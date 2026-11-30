@@ -320,13 +320,19 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config BalanceCheckConfig) ty
 
 func onTaskBody(ctx wrapper.HttpContext, config BalanceCheckConfig, body []byte) types.Action {
 	var task struct {
-		Code int `json:"taskCode"`
+		CamelCode *int `json:"taskCode"`
+		SnakeCode *int `json:"task_code"`
 	}
-	if err := json.Unmarshal(body, &task); err != nil || task.Code <= 0 {
+	err := json.Unmarshal(body, &task)
+	code := task.CamelCode
+	if code == nil {
+		code = task.SnakeCode
+	}
+	if err != nil || code == nil || *code <= 0 || (task.SnakeCode != nil && *task.SnakeCode != *code) {
 		teamAdmissionError(http.StatusBadRequest)
 		return types.DataStopIterationNoBuffer
 	}
-	if task.Code != 2534 && task.Code != 2535 {
+	if *code != 2534 && *code != 2535 {
 		// Open Platform owns other task types and interprets their original team selector.
 		if err := proxywasm.SetProperty([]string{teambilling.OperationProperty}, []byte("business-task")); err != nil {
 			teamAdmissionError(http.StatusServiceUnavailable)
