@@ -23,6 +23,9 @@ func TestAutomaticReporting(t *testing.T) {
 			rejected                                                  bool
 			report                                                    string
 		}{
+			{"video forward skips outer usage", "wujieai-open-task-scheduling", "POST", "/wj-open/v2/task/seedance/video/create", "forward", "forward", "", "57", "", false, ""},
+			{"video without admission", "wujieai-open-task-scheduling", "POST", "/wj-open/v2/task/minimax/video/create", "", "", "", "", "", true, ""},
+			{"old balance plugin video read", "wujieai-open-task-scheduling", "GET", "/wj-open/v2/task/minimax/video/query?taskKey=x", "", "", "", "", "", false, ""},
 			{"chat after rewrite", chat, "POST", "/rewritten", "usage", "", "", "57", "", false, "/internal/model/usage/team-report"},
 			{"legacy v4 pro", "ai-route-deepseek-v4-pro.internal", "POST", "/v1/chat/completions", "usage", "", "", "57", "", false, "/internal/model/usage/team-report"},
 			{"2535 empty search", "ai-route-deepseek.internal", "POST", "/v1/tools/search", "search", "", teambilling.SearchSKU, "57", "", false, ""},

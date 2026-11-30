@@ -41,7 +41,8 @@ func Operation() (string, error) {
 		return "", fmt.Errorf("resolved model route unavailable")
 	}
 	name := string(route)
-	if name != "wujieai-open-platform" && !IsManagedRoute(name) {
+	const scheduling = "wujieai-open-task-scheduling"
+	if name != scheduling && name != "wujieai-open-platform" && !IsManagedRoute(name) {
 		// Older/custom model ingresses do not all follow the generated name convention.
 		// Use the same trusted ai-proxy property the legacy usage filter used to recognize them.
 		provider, _ := proxywasm.GetProperty([]string{"wasm.providerType"})
@@ -58,6 +59,19 @@ func Operation() (string, error) {
 		return "", fmt.Errorf("request path unavailable")
 	}
 	path, _, _ := strings.Cut(raw, "?")
+	if name == scheduling {
+		switch path {
+		case "/wj-open/v2/task/seedance/video/create", "/wj-open/v2/task/minimax/video/create":
+			if method == http.MethodPost {
+				return "forward", nil
+			}
+		case "/wj-open/v2/task/seedance/video/query", "/wj-open/v2/task/minimax/video/query":
+			if method == http.MethodGet {
+				return "read", nil
+			}
+		}
+		return "external", nil
+	}
 	if name == "wujieai-open-platform" {
 		switch path {
 		case "/wj-open/v2/open-platform/task/task_create":

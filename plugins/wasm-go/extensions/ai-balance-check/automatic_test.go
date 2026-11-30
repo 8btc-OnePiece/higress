@@ -16,12 +16,18 @@ func TestAutomaticAdmission(t *testing.T) {
 	const platform = "wujieai-open-platform"
 	const create = "/wj-open/v2/open-platform/task/task_create"
 	const selected = "9943d4d9-d20b-49db-809d-88586f950fc7"
-	const config = `{"teamApiUrl":"https://admission.test/admit","serviceName":"billing","_rules_":[{"_match_route_":["wujieai-open-platform","ai-route-gemini-3.1-flash-image-preview-times.internal"],"apiUrl":"https://billing.test/personal","serviceName":"legacy"}]}`
+	const config = `{"teamApiUrl":"https://admission.test/admit","serviceName":"billing","_rules_":[{"_match_route_":["wujieai-open-platform","wujieai-open-task-scheduling","ai-route-gemini-3.1-flash-image-preview-times.internal"],"apiUrl":"https://billing.test/personal","serviceName":"legacy"}]}`
 	test.RunTest(t, func(t *testing.T) {
 		for _, tc := range []struct {
 			name, route, method, path, version, team, call, op string
 			status                                             uint32
 		}{
+			{"old Seedance create", "wujieai-open-task-scheduling", "POST", "/wj-open/v2/task/seedance/video/create", "", "", "/admit", "forward", 0},
+			{"selected MiniMax create", "wujieai-open-task-scheduling", "POST", "/wj-open/v2/task/minimax/video/create", "2", selected, "/admit", "forward", 0},
+			{"missing video team", "wujieai-open-task-scheduling", "POST", "/wj-open/v2/task/seedance/video/create", "2", "", "", "", 400},
+			{"old Seedance query", "wujieai-open-task-scheduling", "GET", "/wj-open/v2/task/seedance/video/query?taskKey=x", "", "", "", "read", 0},
+			{"selected MiniMax query", "wujieai-open-task-scheduling", "GET", "/wj-open/v2/task/minimax/video/query?taskKey=x", "2", selected, "", "read", 0},
+			{"other scheduling operation retains check", "wujieai-open-task-scheduling", "POST", "/wj-open/v2/task/minimax/video/query", "", "", "/personal", "", 0},
 			{"old image selects default", image, "POST", "/v1/images/generations", "", "", "/admit", "image", 0},
 			{"selected image", image, "POST", "/v1/images/edits?x=1", "2", selected, "/admit", "image", 0},
 			{"chat uses selected team", chat, "POST", "/v1/chat/completions", "2", selected, "/admit", "usage", 0},
@@ -80,7 +86,7 @@ func TestAutomaticAdmission(t *testing.T) {
 					require.Len(t, calls, 1)
 					require.Contains(t, calls[0].Headers, [2]string{":path", tc.call})
 					if tc.call == "/admit" {
-						if tc.op == "forward" {
+						if tc.path == create || tc.path == create+"_sync" {
 							require.Equal(t, types.DataStopIterationAndBuffer, action)
 						} else {
 							require.Equal(t, types.HeaderStopAllIterationAndWatermark, action)
