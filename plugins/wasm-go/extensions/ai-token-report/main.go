@@ -250,6 +250,10 @@ func rejectTeamUsage(status int) types.Action {
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig) types.Action {
+	path, _ := proxywasm.GetHttpRequestHeader(":path")
+	if measuredOpenAIPath(path) {
+		ctx.SetContext("openAIUsageStream", &usageStream{})
+	}
 	// The paid-path decision is made after route classification in the balance filter.
 	unlisted := false
 	if config.unlistedConfig != nil {
@@ -483,6 +487,11 @@ func setUsageToContext(ctx wrapper.HttpContext, usage tokenusage.TokenUsage) {
 	}
 }
 
+func setObservedUsage(ctx wrapper.HttpContext, usage tokenusage.TokenUsage) {
+	setUsageToContext(ctx, usage)
+	ctx.SetContext("usageObserved", true)
+}
+
 // shouldAccumulateChunk checks if a chunk should be accumulated for later usage parsing
 func shouldAccumulateChunk(data []byte) bool {
 	return bytes.Contains(data, []byte(`"usage"`)) ||
@@ -584,7 +593,11 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config TokenUsageReportConfig,
 	}
 
 	// Extract token usage from response body (only if not disabled)
-	if !config.disableOpenaiUsage {
+	stream, openAI := ctx.GetContext("openAIUsageStream").(*usageStream)
+	if openAI && !config.disableOpenaiUsage {
+		stream.feed(data, endOfStream, func(u tokenusage.TokenUsage) { setObservedUsage(ctx, u) })
+	}
+	if !config.disableOpenaiUsage && ctx.GetContext("usageObserved") == nil {
 		usage := tokenusage.GetTokenUsage(ctx, data)
 		if usage.TotalToken > 0 {
 			setUsageToContext(ctx, usage)
@@ -607,7 +620,7 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config TokenUsageReportConfig,
 		ctx.SetContext(LLMServiceDuration, duration)
 
 		// Try parsing from accumulated body if no TotalToken yet
-		if !config.disableOpenaiUsage {
+		if ctx.GetContext("usageObserved") == nil && !config.disableOpenaiUsage {
 			totalTokenVal := ctx.GetContext(CtxKeyTotalToken)
 			totalToken, _ := convertToUInt(totalTokenVal)
 			if totalToken == 0 {
@@ -660,7 +673,15 @@ func onHttpResponseBody(ctx wrapper.HttpContext, config TokenUsageReportConfig, 
 	ctx.SetContext(LLMServiceDuration, duration)
 
 	// Extract token usage from response body
-	if !config.disableOpenaiUsage {
+	if ctx.GetContext("openAIUsageStream") != nil && !config.disableOpenaiUsage {
+		if usage, ok := openAIUsage(body); ok {
+			setObservedUsage(ctx, usage)
+			if usage.Model != "" {
+				ctx.SetContext(CtxKeyModel, usage.Model)
+			}
+		}
+	}
+	if !config.disableOpenaiUsage && ctx.GetContext("usageObserved") == nil {
 		if usage := tokenusage.GetTokenUsage(ctx, body); usage.TotalToken > 0 {
 			// Update model from response body if not already set (or override with response value)
 			if usage.Model != "" && usage.Model != tokenusage.ModelUnknown {
@@ -984,6 +1005,9 @@ func reportTokenUsageFromContext(ctx wrapper.HttpContext, config TokenUsageRepor
 		if tokenUsageStr, ok := tokenUsageVal.(string); ok {
 			// 将驼峰命名转换为下划线命名
 			tokenUsage = convertCamelToSnakeJSON(tokenUsageStr)
+			if ctx.GetContext("usageObserved") == true && strings.HasPrefix(tokenUsage, "{") {
+				tokenUsage = `{"usage_observed":true,` + tokenUsage[1:]
+			}
 		}
 	}
 
