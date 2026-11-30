@@ -69,6 +69,9 @@ func TestAutomaticAdmission(t *testing.T) {
 					require.Equal(t, types.HeaderStopIteration, action)
 					require.Empty(t, h.GetHttpCalloutAttributes())
 					body := `{"taskCode":2534}`
+					if tc.name == "selected task" {
+						body = `{"task_code":2534}`
+					}
 					if tc.path == create+"_sync" {
 						body = `{"taskCode":2535}`
 					}
@@ -142,6 +145,52 @@ func TestSharedTaskEntryPreservesOtherTaskTypes(t *testing.T) {
 		value, err := proxywasm.GetProperty([]string{teambilling.OperationProperty})
 		require.NoError(t, err)
 		require.Equal(t, "business-task", string(value))
+	})
+}
+
+func TestVideoChildTaskCode(t *testing.T) {
+	const team = "9943d4d9-d20b-49db-809d-88586f950fc7"
+	const config = `{"teamApiUrl":"https://admission.test/admit","serviceName":"billing"}`
+	test.RunTest(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name, body string
+			rejected   bool
+		}{
+			{"modelgate", `{"task_code":2508,"param":"{}"}`, false},
+			{"pixmax", `{"task_code":2509,"param":"{}"}`, false},
+			{"minimax", `{"task_code":2513,"param":"{}"}`, false},
+			{"halo", `{"task_code":2514,"param":"{}"}`, false},
+			{"matching codes", `{"taskCode":2513,"task_code":2513}`, false},
+			{"conflicting codes", `{"taskCode":2513,"task_code":2534}`, true},
+			{"missing code", `{"param":"{}"}`, true},
+			{"invalid code", `{"task_code":0}`, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, start := test.NewTestHost([]byte(config))
+				defer h.Reset()
+				require.Equal(t, types.OnPluginStartStatusOK, start)
+				require.NoError(t, h.SetRouteName("wujieai-open-platform"))
+				require.Equal(t, types.HeaderStopIteration, h.CallOnHttpRequestHeaders([][2]string{
+					{":method", "POST"}, {":path", "/wj-open/v2/open-platform/task/task_create"}, {":authority", "test.example"},
+					{"content-type", "application/json"}, {"X-Wujie-Billing-Version", "2"}, {teamUUIDHeader, team},
+				}))
+				action := h.CallOnHttpRequestBody([]byte(tc.body))
+				if tc.rejected {
+					require.NotNil(t, h.GetLocalResponse())
+					require.EqualValues(t, 400, h.GetLocalResponse().StatusCode)
+					return
+				}
+				require.Nil(t, h.GetLocalResponse())
+				require.Equal(t, types.DataContinue, action)
+				op, err := proxywasm.GetProperty([]string{teambilling.OperationProperty})
+				require.NoError(t, err)
+				require.Equal(t, "business-task", string(op))
+				selector, err := proxywasm.GetHttpRequestHeader(teamUUIDHeader)
+				require.NoError(t, err)
+				require.Equal(t, team, selector)
+				require.Empty(t, h.GetHttpCalloutAttributes())
+			})
+		}
 	})
 }
 
