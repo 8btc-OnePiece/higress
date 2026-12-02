@@ -536,6 +536,7 @@ type ChatToResponsesStreamConverter struct {
 	toolSlots      map[string]int
 
 	finishReason   string
+	doneReceived   bool
 	usage          *usage
 	completedSent  bool
 }
@@ -558,8 +559,12 @@ func NewChatToResponsesStreamConverter() *ChatToResponsesStreamConverter {
 }
 
 // ProcessChunk 消费一段上游 SSE 字节，返回翻译后的 Responses SSE 字节。
-// isLastChunk=true 且尚未发出 response.completed 时强制收尾（防御上游不发
-// [DONE] 的场景）。
+// isLastChunk=true 且尚未发出 response.completed 时按收尾语义处理：
+// 收到过 [DONE] 或已看到 finish_reason 属正常收尾（含 length/content_filter
+// 映射成 incomplete）；两者都没有说明上游异常断流，此时不再伪造
+// response.completed——伪造会让 codex 把截断响应（半截文本、无 tool call）
+// 当成模型最终答复，agent 提前"完工"。流在 response.completed 前关闭是
+// codex 已验证的重试路径，交由客户端按可重试错误自愈。
 func (c *ChatToResponsesStreamConverter) ProcessChunk(chunk []byte, isLastChunk bool) ([]byte, error) {
 	c.lineBuf += string(chunk)
 	var out strings.Builder
@@ -584,6 +589,7 @@ func (c *ChatToResponsesStreamConverter) ProcessChunk(chunk []byte, isLastChunk 
 			continue
 		}
 		if data == "[DONE]" {
+			c.doneReceived = true
 			c.emitCompleted(&out)
 			continue
 		}
@@ -596,7 +602,7 @@ func (c *ChatToResponsesStreamConverter) ProcessChunk(chunk []byte, isLastChunk 
 		c.consumeChatChunk(&chat, &out)
 	}
 
-	if isLastChunk && !c.completedSent {
+	if isLastChunk && !c.completedSent && (c.doneReceived || c.finishReason != "") {
 		c.emitCompleted(&out)
 	}
 

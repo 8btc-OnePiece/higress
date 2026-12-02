@@ -465,7 +465,7 @@ func TestStreamConversion_ChunkSplitAtLineBoundary(t *testing.T) {
 func TestStreamConversion_MissingDoneFinalizesOnLastChunk(t *testing.T) {
 	chunks := []string{
 		"data: {\"id\":\"c4\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
-		// 上游异常断流：没有 [DONE]，isLastChunk 兜底收尾
+		// 上游异常断流：没有 [DONE]，但已见 finish_reason=stop，isLastChunk 兜底收尾
 	}
 	conv := NewChatToResponsesStreamConverter()
 	var all strings.Builder
@@ -483,6 +483,81 @@ func TestStreamConversion_MissingDoneFinalizesOnLastChunk(t *testing.T) {
 	}
 	if last.Get("response.output.0.content.0.text").String() != "hi" {
 		t.Errorf("finalized output wrong: %v", last.Get("response.output"))
+	}
+}
+
+// 上游异常断流（既无 [DONE] 也无 finish_reason）时不得伪造 response.completed：
+// 截断响应伪装成正常完成，会让 codex 把半截文本当成模型最终答复提前收工
+// （每日发布入口 preflight 提前终止事故，2026-12-02）。正确行为是流在
+// response.completed 前关闭，客户端按可重试错误自愈重试。
+func TestStreamConversion_AbnormalTerminationDoesNotFakeComplete(t *testing.T) {
+	chunks := []string{
+		"data: {\"id\":\"c5\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+		"data: {\"id\":\"c5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Let me find the previous live version and run the\"},\"finish_reason\":null}]}\n\n",
+		// 上游断流：无 finish_reason、无 [DONE]，连接直接结束
+	}
+	conv := NewChatToResponsesStreamConverter()
+	var all strings.Builder
+	for i, c := range chunks {
+		out, _ := conv.ProcessChunk([]byte(c), i == len(chunks)-1)
+		all.Write(out)
+	}
+	events := parseSSE(t, []byte(all.String()))
+	for _, e := range events {
+		if e.Get("type").String() == "response.completed" {
+			t.Fatalf("abnormal termination must not emit response.completed, got events: %v", eventTypes(events))
+		}
+	}
+	// 正常前缀事件仍要发出（created/delta 照常透传给下游）
+	types := eventTypes(events)
+	if len(types) == 0 || types[0] != "response.created" {
+		t.Fatalf("expected created event first, got %v", types)
+	}
+	foundDelta := false
+	for _, ty := range types {
+		if ty == "response.output_text.delta" {
+			foundDelta = true
+		}
+	}
+	if !foundDelta {
+		t.Fatalf("expected streamed deltas before the drop, got %v", types)
+	}
+}
+
+// 收到 [DONE] 但上游没给 finish_reason：仍按正常完成收尾（保持旧语义，
+// 兼容"优雅结束但省略 finish_reason"的非标准上游）。
+func TestStreamConversion_GracefulDoneWithoutFinishReasonStillCompletes(t *testing.T) {
+	chunks := []string{
+		"data: {\"id\":\"c6\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done text\"},\"finish_reason\":null}]}\n\n",
+		"data: [DONE]\n\n",
+	}
+	events := feedChunks(t, chunks)
+	last := events[len(events)-1]
+	if last.Get("type").String() != "response.completed" {
+		t.Fatalf("[DONE] without finish_reason should finalize, last = %v", last.Get("type"))
+	}
+	if last.Get("response.status").String() != "completed" {
+		t.Errorf("status = %v, want completed", last.Get("response.status"))
+	}
+}
+
+// 见到 finish_reason=length 但没等到 [DONE]：isLastChunk 兜底成 incomplete，
+// 让客户端能区分"截断"与"正常完成"。
+func TestStreamConversion_MissingDoneWithLengthFinalizesIncomplete(t *testing.T) {
+	chunks := []string{
+		"data: {\"id\":\"c7\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\n",
+		"data: {\"id\":\"c7\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}}\n\n",
+	}
+	events := feedChunks(t, chunks)
+	last := events[len(events)-1]
+	if last.Get("type").String() != "response.completed" {
+		t.Fatalf("finish_reason=length must finalize, last = %v", last.Get("type"))
+	}
+	if last.Get("response.status").String() != "incomplete" {
+		t.Errorf("status = %v, want incomplete", last.Get("response.status"))
+	}
+	if last.Get("response.incomplete_details.reason").String() != "max_output_tokens" {
+		t.Errorf("incomplete_details = %v, want max_output_tokens", last.Get("response.incomplete_details"))
 	}
 }
 
