@@ -16,7 +16,7 @@ static_resources:
             - name: test
               domains: ["*"]
               routes:
-              - name: ai-route-standby.internal
+              - name: ai-route-primary.fallback.internal
                 match:
                   path: /v1/chat/completions
                   headers: [{name: x-higress-fallback-from, string_match: {exact: ai-route-primary.internal}}]
@@ -61,7 +61,7 @@ static_resources:
                   code: {local: {filename: __WASM__}}
                 configuration:
                   "@type": type.googleapis.com/google.protobuf.StringValue
-                  value: '{"_rules_":[{"_match_route_":["ai-route-primary.internal","ai-route-standby.internal"],"serviceName":"billing","apiUrl":"https://billing.test/wj-open/v2/account/aipc/credit/status"}]}'
+                  value: '{"_rules_":[{"_match_route_":["ai-route-primary.internal"],"serviceName":"billing","apiUrl":"https://billing.test/wj-open/v2/account/aipc/credit/status"}]}'
           - name: envoy.filters.http.router
             typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}
   clusters:

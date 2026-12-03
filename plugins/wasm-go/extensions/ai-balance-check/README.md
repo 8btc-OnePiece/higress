@@ -8,6 +8,8 @@ The AI Balance Check plugin is a Higress WASM plugin that validates user balance
 
 模型路由沿用已有余额规则。个人请求使用原个人余额接口，由 OnePiece 按迁移状态检查对应钱包。指定团队时，插件用原 API Key 调用同一网关域名下已有的 Claw `POST /wj-open/v2/claw/internal/aipc/teams/billing-admission`，核验团队成员资格和余额。请求号与准入返回的团队保存在 Envoy 请求上下文中。主备切换时用原团队重新准入，校验归属后继续执行。
 
+全局余额检查关闭时，网关生成的 `ai-route-<模型>.fallback.internal` 路由可沿用对应主路由的余额规则。插件只在原请求上下文与主路由对应时使用这条规则，并重新查余额或团队准入。显式配置的规则优先。
+
 同批更新余额和用量插件。测试环境的团队用量沿用内网 Open Platform 服务来源，业务 YAML、数据库和部署凭据均无需新增配置。
 
 ## Features

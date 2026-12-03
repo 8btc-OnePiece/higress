@@ -66,7 +66,7 @@ func newRouteBillingHost(t *testing.T, config string) (test.TestHost, types.OnPl
 
 func TestModelFallbackAcrossHttpContexts(t *testing.T) {
 	const primary = "ai-route-deepseek-v4-flash.internal"
-	const standby = "ai-route-deepseek-v4-flash-fallback.internal"
+	const standby = "ai-route-deepseek-v4-flash.fallback.internal"
 	const otherTeam = "3493d4d9-d20b-49db-809d-88586f950fc7"
 	test.RunTest(t, func(t *testing.T) {
 		for _, tc := range []struct {
@@ -81,6 +81,7 @@ func TestModelFallbackAcrossHttpContexts(t *testing.T) {
 			{"changed actor", fallbackTestTeam, "", "", "changed", "req-1", primary, false, true},
 			{"changed request", fallbackTestTeam, "", "", "fixture", "req-2", primary, false, true},
 			{"changed team", fallbackTestTeam, "", otherTeam, "fixture", "req-1", primary, false, true},
+			{"different generated standby", fallbackTestTeam, "2", "", "fixture", "req-1", primary, false, true},
 			{"changed origin", fallbackTestTeam, "", "", "fixture", "req-1", standby, false, true},
 			{"lost origin", fallbackTestTeam, "", "", "fixture", "req-1", "", false, true},
 			{"failed primary admission", fallbackTestTeam, "", "", "fixture", "req-1", primary, true, true},
@@ -141,7 +142,11 @@ func TestModelFallbackAcrossHttpContexts(t *testing.T) {
 				defer h.Reset()
 				require.Equal(t, types.OnPluginStartStatusOK, start)
 				require.NoError(t, h.SetProperty([]string{teambilling.RouteFallbackProperty}, state))
-				require.NoError(t, h.SetRouteName(standby))
+				target := standby
+				if tc.name == "different generated standby" {
+					target = "ai-route-azure-embeddings.fallback.internal"
+				}
+				require.NoError(t, h.SetRouteName(target))
 				h.CallOnHttpRequestHeaders(redirected)
 				calls := h.GetHttpCalloutAttributes()
 				if tc.rejectTarget {
@@ -198,6 +203,46 @@ func TestTeamFallbackRequiresRequestState(t *testing.T) {
 				require.NotNil(t, h.GetLocalResponse())
 				require.EqualValues(t, 503, h.GetLocalResponse().StatusCode)
 				require.Empty(t, h.GetHttpCalloutAttributes())
+			})
+		}
+	})
+}
+
+func TestGeneratedStandbyRuleBoundaries(t *testing.T) {
+	const primary = "ai-route-primary.internal"
+	const standby = "ai-route-primary.fallback.internal"
+	const policy = `"_match_route_":["ai-route-primary.internal"],"apiUrl":"https://gate.test/wj-open/v2/account/aipc/credit/status","serviceName":"primary"`
+	const own = `{"_match_route_":["ai-route-primary.fallback.internal"],"apiUrl":"https://gate.test/own","serviceName":"explicit"}`
+	test.RunTest(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name, config, route, origin, path string
+			rejected                          bool
+		}{
+			{"generated standby needs original request", `{"_rules_":[{` + policy + `}]}`, standby, primary, "", true},
+			{"explicit standby takes priority", `{"_rules_":[{` + policy + `},` + own + `]}`, standby, primary, "/own", false},
+			{"different model is untouched", `{"_rules_":[{` + policy + `}]}`, "ai-route-other.fallback.internal", primary, "", false},
+			{"service-scoped rule is not widened", `{"_rules_":[{` + policy + `,"_match_service_":["limited"]}]}`, standby, primary, "", false},
+			{"global policy is unchanged", `{"apiUrl":"https://gate.test/global","serviceName":"global","_rules_":[{` + policy + `}]}`, standby, primary, "/global", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, status := newRouteBillingHost(t, tc.config)
+				defer h.Reset()
+				require.Equal(t, types.OnPluginStartStatusOK, status)
+				require.NoError(t, h.SetRouteName(tc.route))
+				h.CallOnHttpRequestHeaders([][2]string{{":method", "POST"}, {":authority", "model.test"}, {":path", "/v1/chat/completions"}, {"x-higress-fallback-from", tc.origin}, {OriginalAPIKey, "fixture"}})
+				if tc.rejected {
+					require.NotNil(t, h.GetLocalResponse())
+					require.EqualValues(t, 503, h.GetLocalResponse().StatusCode)
+				} else {
+					require.Nil(t, h.GetLocalResponse())
+				}
+				calls := h.GetHttpCalloutAttributes()
+				if tc.path == "" {
+					require.Empty(t, calls)
+				} else {
+					require.Len(t, calls, 1)
+					require.Contains(t, calls[0].Headers, [2]string{":path", tc.path})
+				}
 			})
 		}
 	})

@@ -145,12 +145,12 @@ jobs:
     - name: Set WASM_PATH environment variable
       run: |
         echo "WASM_PATH=$(pwd)/plugins/wasm-go/extensions/${{ matrix.plugin }}/main.wasm" >> $GITHUB_ENV
+        echo "WASM_FILE_PATH=$(pwd)/plugins/wasm-go/extensions/${{ matrix.plugin }}/main.wasm" >> $GITHUB_ENV
         
     - name: Run tests with coverage for ${{ matrix.plugin }}
       working-directory: plugins/wasm-go/extensions/${{ matrix.plugin }}
       run: |
-        # 检查是否存在main_test.go文件
-        if [ -f "main_test.go" ]; then
+        if compgen -G "*_test.go" > /dev/null; then
           echo "Running tests for ${{ matrix.plugin }}..."
           
           # 运行测试并生成覆盖率报告

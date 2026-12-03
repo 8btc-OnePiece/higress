@@ -39,6 +39,7 @@ type BalanceCheckConfig struct {
 	autoAdmission         *BalanceCheckConfig
 	routeAdmission        *BalanceCheckConfig
 	fallback              *routeFallback
+	inheritedStandby      bool
 	checkClient           wrapper.HttpClient
 	apiUrl                string
 	serviceName           string
@@ -60,12 +61,7 @@ type BalanceCheckConfig struct {
 func main() {}
 
 func init() {
-	wrapper.SetCtx(
-		"ai-balance-check",
-		wrapper.ParseOverrideConfig(parseGlobalConfig, parseRuleConfig),
-		wrapper.ProcessRequestHeaders(onHttpRequestHeaders),
-		wrapper.ProcessRequestBody(onTaskBody),
-	)
+	proxywasm.SetVMContext(&balanceVM{})
 }
 
 // Keep legacy policy route-local. Only the environment admission client is inherited.

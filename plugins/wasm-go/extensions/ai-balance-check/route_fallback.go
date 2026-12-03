@@ -66,9 +66,13 @@ func prepareRouteFallback(config *BalanceCheckConfig) types.Action {
 	id := teambilling.RequestID()
 	digest := sha256.Sum256([]byte(key))
 	binding := routeFallback{Route: string(route), KeyHash: hex.EncodeToString(digest[:]), RequestID: id, Personal: vErr != nil && tErr != nil}
+	if config.inheritedStandby && len(state) == 0 {
+		return teamAdmissionError(http.StatusServiceUnavailable)
+	}
 	if len(state) != 0 {
 		var prior routeFallback
 		if json.Unmarshal(state, &prior) != nil || from == "" ||
+			(config.inheritedStandby && strings.TrimSuffix(string(route), ".fallback.internal")+".internal" != prior.Route) ||
 			strings.TrimSuffix(from, ".internal") != strings.TrimSuffix(prior.Route, ".internal") ||
 			key == "" || prior.KeyHash != binding.KeyHash || (suppliedID != "" && prior.RequestID != suppliedID) {
 			return teamAdmissionError(http.StatusServiceUnavailable)
