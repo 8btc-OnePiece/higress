@@ -78,17 +78,18 @@ type TokenUsageReportRequest struct {
 
 // TokenUsageReportConfig holds the configuration for token usage reporting
 type TokenUsageReportConfig struct {
-	autoReport         *TokenUsageReportConfig
-	delivery           *teamDelivery
-	reportClient       wrapper.HttpClient
-	reportApiUrl       string
-	reportServiceName  string
-	reportTimeout      int32
-	disableOpenaiUsage bool
-	teamReportCluster  *wrapper.FQDNCluster
-	requireTeamID      bool
-	unlistedConfig     *TokenUsageReportConfig
-	source             sourceConfig
+	autoReport            *TokenUsageReportConfig
+	inferMissingOperation bool
+	delivery              *teamDelivery
+	reportClient          wrapper.HttpClient
+	reportApiUrl          string
+	reportServiceName     string
+	reportTimeout         int32
+	disableOpenaiUsage    bool
+	teamReportCluster     *wrapper.FQDNCluster
+	requireTeamID         bool
+	unlistedConfig        *TokenUsageReportConfig
+	source                sourceConfig
 }
 
 func main() {}
@@ -110,8 +111,12 @@ func parseGlobalConfig(raw gjson.Result, config *TokenUsageReportConfig) error {
 	if err := parseConfig(raw, config); err != nil {
 		return err
 	}
-	if config.teamReportCluster != nil && !config.requireTeamID {
+	if !config.requireTeamID && (config.teamReportCluster != nil || config.reportApiUrl != "") {
 		team := *config
+		team.inferMissingOperation = config.teamReportCluster != nil
+		if team.teamReportCluster == nil {
+			team.teamReportCluster = &wrapper.FQDNCluster{FQDN: "onepiece-open-platform-internal.dns", Port: 8080}
+		}
 		team.requireTeamID = true
 		team.delivery = &teamDelivery{cluster: team.teamReportCluster, timeout: uint32(team.reportTimeout), pending: make(map[*teamEvent]struct{})}
 		wrapper.RegisterTickFunc(0, team.delivery.flush)
@@ -270,7 +275,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	} else {
 		value, err := proxywasm.GetProperty([]string{teambilling.OperationProperty})
 		operation = string(value)
-		if err == types.ErrorStatusNotFound && config.autoReport != nil {
+		if err == types.ErrorStatusNotFound && config.autoReport != nil && config.autoReport.inferMissingOperation {
 			// An older balance filter has no marker. Guard catalog routes until admission is ready.
 			operation, err = teambilling.Operation()
 		}
@@ -278,7 +283,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 			return rejectTeamUsage(http.StatusServiceUnavailable)
 		}
 	}
-	if operation == "configured" {
+	if operation == "configured" || operation == teambilling.PersonalOperation {
 		operation = ""
 	}
 	if operation == "external" {
@@ -297,7 +302,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 		return types.ActionContinue
 	}
 	if operation != "" {
-		if config.autoReport != nil {
+		if config.autoReport != nil && (config.autoReport.inferMissingOperation || config.teamReportCluster == nil) {
 			config = *config.autoReport
 		}
 		if operation != "read" && config.teamReportCluster == nil {
@@ -317,6 +322,16 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	}
 	if marked && version != "2" {
 		return rejectTeamUsage(http.StatusBadRequest)
+	}
+	// With an older balance filter an unversioned selector is still team intent.
+	// Never send that request through personal reporting on a model ingress.
+	if operation == "" && config.teamReportCluster == nil {
+		if _, err := proxywasm.GetHttpRequestHeader(teamUUIDHeader); err != types.ErrorStatusNotFound {
+			route, _ := proxywasm.GetProperty([]string{"route_name"})
+			if teambilling.IsManagedRoute(string(route)) {
+				return rejectTeamUsage(http.StatusServiceUnavailable)
+			}
+		}
 	}
 	settlement, _ := proxywasm.GetProperty([]string{"wasm.teamBillingSettlement"})
 	perCallModel, _ := proxywasm.GetProperty([]string{"wasm.teamBillingPerCallModel"})

@@ -156,3 +156,73 @@ func TestPluginTrialDoesNotReport(t *testing.T) {
 		}
 	})
 }
+
+func TestReportingWithoutTeamService(t *testing.T) {
+	const config = `{"reportApiUrl":"https://pref-gate.wujieai.com/open-platform-private/model/usage/report","reportServiceName":"wujieai-pref","reportTimeout":3000}`
+	test.RunTest(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name, operation, teamID     string
+			selector, version, rejected bool
+		}{
+			{"old balance with personal request", "", "", false, false, false},
+			{"new balance with personal request", teambilling.PersonalOperation, "", false, false, false},
+			{"admitted team", "usage", "57", false, true, false},
+			{"missing admitted team", "usage", "", false, true, true},
+			{"legacy team selector without admission", "", "", true, false, true},
+			{"v2 without admission", "", "", false, true, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, status := test.NewTestHost([]byte(config))
+				defer h.Reset()
+				require.Equal(t, types.OnPluginStartStatusOK, status)
+				id := h.InitializeHttpContext()
+				require.NoError(t, h.SetRouteName("ai-route-deepseek-v4-flash.internal"))
+				require.NoError(t, h.SetProperty([]string{"wasm.providerType"}, []byte("openai")))
+				require.NoError(t, h.SetProperty([]string{"wasm.requestModel"}, []byte("deepseek-flash")))
+				if tc.operation != "" {
+					require.NoError(t, h.SetProperty([]string{teambilling.OperationProperty}, []byte(tc.operation)))
+				}
+				if tc.teamID != "" {
+					require.NoError(t, h.SetProperty([]string{"wasm.teamId"}, []byte(tc.teamID)))
+				}
+				headers := [][2]string{{":authority", "model.test"}, {":method", "POST"}, {":path", "/v1/chat/completions"}, {OriginalAPIKey, "fixture"}, {"request-id", "receipt-1"}}
+				if tc.selector {
+					headers = append(headers, [2]string{teamUUIDHeader, "9943d4d9-d20b-49db-809d-88586f950fc7"})
+				}
+				if tc.version {
+					headers = append(headers, [2]string{"X-Wujie-Billing-Version", "2"})
+				}
+				action := h.CallOnRequestHeaders(id, headers, false)
+				if tc.rejected {
+					require.NotNil(t, h.GetSentLocalResponse(id))
+					require.Equal(t, uint32(503), h.GetSentLocalResponse(id).StatusCode)
+					require.Empty(t, h.GetCalloutAttributesFromContext(id))
+					return
+				}
+				require.Equal(t, types.ActionContinue, action)
+				h.CallOnResponseHeaders(id, [][2]string{{":status", "200"}, {"content-type", "application/json"}}, false)
+				h.CallOnResponseBody(id, []byte(`{"model":"deepseek-flash","usage":{"prompt_tokens":9,"completion_tokens":5,"total_tokens":14}}`), true)
+				calls := h.GetCalloutAttributesFromContext(id)
+				if tc.teamID != "" {
+					require.Empty(t, calls)
+					h.CompleteHttpContext(id)
+					h.Tick()
+					calls = h.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+				}
+				require.Len(t, calls, 1)
+				var body TokenUsageReportRequest
+				require.NoError(t, json.Unmarshal(calls[0].Body, &body))
+				require.Equal(t, "receipt-1", body.RequestId)
+				if tc.teamID != "" {
+					require.Equal(t, "outbound|8080||onepiece-open-platform-internal.dns", calls[0].Upstream)
+					require.Contains(t, calls[0].Headers, [2]string{":path", "/internal/model/usage/team-report"})
+					require.Equal(t, int64(57), body.TeamID)
+				} else {
+					require.Equal(t, "outbound|443||wujieai-pref.dns", calls[0].Upstream)
+					require.Contains(t, calls[0].Headers, [2]string{":path", "/open-platform-private/model/usage/report"})
+					require.Zero(t, body.TeamID)
+				}
+			})
+		}
+	})
+}

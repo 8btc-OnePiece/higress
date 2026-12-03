@@ -37,6 +37,7 @@ type OpenAIError struct {
 
 type BalanceCheckConfig struct {
 	autoAdmission         *BalanceCheckConfig
+	routeAdmission        *BalanceCheckConfig
 	checkClient           wrapper.HttpClient
 	apiUrl                string
 	serviceName           string
@@ -115,6 +116,15 @@ func parseRuleConfig(raw gjson.Result, global BalanceCheckConfig, config *Balanc
 		return err
 	}
 	config.autoAdmission = global.autoAdmission
+	if config.autoAdmission == nil && config.teamEndpoint == nil && !config.teamVersionGuardOnly && config.teamPaidPaths == nil {
+		endpoint, err := url.Parse(config.apiUrl)
+		if err == nil && endpoint.Scheme == "https" && endpoint.User == nil && endpoint.RequestURI() == "/wj-open/v2/account/aipc/credit/status" && endpoint.Fragment == "" {
+			endpoint.Path = "/wj-open/v2/claw/internal/aipc/teams/billing-admission"
+			config.routeAdmission = &BalanceCheckConfig{
+				checkClient: config.checkClient, teamEndpoint: endpoint, teamRouteMode: "compat", apiTimeout: config.apiTimeout,
+			}
+		}
+	}
 	return nil
 }
 
@@ -298,6 +308,25 @@ func sendErrorResponse(ctx wrapper.HttpContext, config *BalanceCheckConfig, mess
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config BalanceCheckConfig) types.Action {
+	if config.routeAdmission != nil {
+		route, _ := proxywasm.GetProperty([]string{"route_name"})
+		if teambilling.IsManagedRoute(string(route)) {
+			_, versionErr := proxywasm.GetHttpRequestHeader("X-Wujie-Billing-Version")
+			_, selectorErr := proxywasm.GetHttpRequestHeader(teamUUIDHeader)
+			if versionErr == types.ErrorStatusNotFound && selectorErr == types.ErrorStatusNotFound {
+				origin, _ := proxywasm.GetHttpRequestHeader("x-higress-fallback-from")
+				proof, _ := proxywasm.GetHttpRequestHeader(fallbackProofHeader)
+				if origin != "" || proof != "" {
+					return teamAdmissionError(http.StatusServiceUnavailable)
+				}
+				if err := proxywasm.SetProperty([]string{teambilling.OperationProperty}, []byte(teambilling.PersonalOperation)); err != nil {
+					return teamAdmissionError(http.StatusServiceUnavailable)
+				}
+			} else {
+				config.autoAdmission = config.routeAdmission
+			}
+		}
+	}
 	// Only shared Open Platform submission routes need the task body.
 	var op string
 	if config.autoAdmission != nil {
