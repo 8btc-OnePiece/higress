@@ -78,7 +78,7 @@ type TokenUsageReportRequest struct {
 
 // TokenUsageReportConfig holds the configuration for token usage reporting
 type TokenUsageReportConfig struct {
-	autoReport            *TokenUsageReportConfig
+	automaticDelivery     *teamDelivery
 	inferMissingOperation bool
 	delivery              *teamDelivery
 	reportClient          wrapper.HttpClient
@@ -108,38 +108,62 @@ func init() {
 }
 
 func parseGlobalConfig(raw gjson.Result, config *TokenUsageReportConfig) error {
-	if err := parseConfig(raw, config); err != nil {
+	if err := parseConfig(raw, config, false); err != nil {
 		return err
 	}
-	if !config.requireTeamID && (config.teamReportCluster != nil || config.reportApiUrl != "") {
-		team := *config
-		team.inferMissingOperation = config.teamReportCluster != nil
-		if team.teamReportCluster == nil {
-			team.teamReportCluster = &wrapper.FQDNCluster{FQDN: "onepiece-open-platform-internal.dns", Port: 8080}
-		}
-		team.requireTeamID = true
-		team.delivery = &teamDelivery{cluster: team.teamReportCluster, timeout: uint32(team.reportTimeout), pending: make(map[*teamEvent]struct{})}
-		wrapper.RegisterTickFunc(0, team.delivery.flush)
-		config.autoReport = &team
+	if !config.requireTeamID {
+		config.inferMissingOperation = config.teamReportCluster != nil
+		config.configureAutomaticDelivery(nil, raw)
 	}
 	return nil
 }
 
 func parseRuleConfig(raw gjson.Result, global TokenUsageReportConfig, config *TokenUsageReportConfig) error {
-	if err := parseConfig(raw, config); err != nil {
+	if err := parseConfig(raw, config, global.automaticDelivery != nil); err != nil {
 		return err
 	}
-	config.autoReport = global.autoReport
+	config.inferMissingOperation = global.inferMissingOperation
+	// Explicit requireTeamId policies keep their existing direct delivery unless
+	// the global team service already enabled automatic reporting.
+	if !config.requireTeamID || global.inferMissingOperation {
+		config.configureAutomaticDelivery(global.automaticDelivery, raw)
+	}
 	return nil
 }
 
-func parseConfig(json gjson.Result, config *TokenUsageReportConfig) error {
+func (config *TokenUsageReportConfig) configureAutomaticDelivery(inherited *teamDelivery, raw gjson.Result) {
+	cluster := config.teamReportCluster
+	timeout := uint32(config.reportTimeout)
+	if inherited != nil {
+		if cluster == nil {
+			cluster = inherited.cluster
+		}
+		if !raw.Get("reportTimeout").Exists() {
+			timeout = inherited.timeout
+		}
+		if *cluster == *inherited.cluster && timeout == inherited.timeout {
+			config.automaticDelivery = inherited
+			return
+		}
+	}
+	if cluster == nil {
+		if config.reportApiUrl == "" {
+			return
+		}
+		cluster = &wrapper.FQDNCluster{FQDN: "onepiece-open-platform-internal.dns", Port: 8080}
+	}
+	queue := &teamDelivery{cluster: cluster, timeout: timeout, pending: make(map[*teamEvent]struct{})}
+	wrapper.RegisterTickFunc(0, queue.flush)
+	config.automaticDelivery = queue
+}
+
+func parseConfig(json gjson.Result, config *TokenUsageReportConfig, hasInheritedDelivery bool) error {
 	if previous := json.Get("teamUnlistedPathConfig"); previous.Exists() {
 		if !previous.IsObject() || previous.Get("teamUnlistedPathConfig").Exists() {
 			return fmt.Errorf("teamUnlistedPathConfig must be a flat original policy")
 		}
 		config.unlistedConfig = new(TokenUsageReportConfig)
-		if err := parseConfig(previous, config.unlistedConfig); err != nil {
+		if err := parseConfig(previous, config.unlistedConfig, false); err != nil {
 			return fmt.Errorf("teamUnlistedPathConfig: %w", err)
 		}
 	}
@@ -155,7 +179,7 @@ func parseConfig(json gjson.Result, config *TokenUsageReportConfig) error {
 	if config.requireTeamID && (config.reportApiUrl == "" || config.teamReportCluster == nil) {
 		return fmt.Errorf("reportApiUrl and teamReportService are required on team billing routes")
 	}
-	if config.reportApiUrl == "" && config.teamReportCluster == nil {
+	if config.reportApiUrl == "" && config.teamReportCluster == nil && !hasInheritedDelivery {
 		return nil
 	}
 	var err error
@@ -281,7 +305,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 			if _, stateErr := proxywasm.GetProperty([]string{teambilling.RouteFallbackProperty}); stateErr != types.ErrorStatusNotFound {
 				return rejectTeamUsage(http.StatusServiceUnavailable)
 			}
-			if config.autoReport != nil && config.autoReport.inferMissingOperation {
+			if config.inferMissingOperation {
 				// An older balance filter has no marker. Guard catalog routes until admission is ready.
 				operation, err = teambilling.Operation()
 			}
@@ -309,8 +333,9 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 		return types.ActionContinue
 	}
 	if operation != "" {
-		if config.autoReport != nil && (config.autoReport.inferMissingOperation || config.teamReportCluster == nil) {
-			config = *config.autoReport
+		if config.automaticDelivery != nil {
+			config.delivery = config.automaticDelivery
+			config.teamReportCluster = config.delivery.cluster
 		}
 		if operation != "read" && config.teamReportCluster == nil {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
