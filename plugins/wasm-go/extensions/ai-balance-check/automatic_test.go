@@ -219,7 +219,7 @@ func TestExplicitUnavailablePrecedesFreeQuery(t *testing.T) {
 func TestRouteAdmissionWithoutGlobalConfig(t *testing.T) {
 	const chat = "ai-route-deepseek-v4-flash.internal"
 	const personal = "/wj-open/v2/account/aipc/credit/status"
-	const admission = teambilling.InternalTeamPath
+	const admission = "/wj-open/v2/claw/internal/aipc/teams/billing-admission"
 	const selected = "9943d4d9-d20b-49db-809d-88586f950fc7"
 	const config = `{"_rules_":[{"_match_route_":["ai-route-deepseek-v4-flash.internal","business"],"serviceName":"wujieai-pref","apiUrl":"https://pref-gate.wujieai.com/wj-open/v2/account/aipc/credit/status","apiTimeout":3000}]}`
 	test.RunTest(t, func(t *testing.T) {
@@ -257,18 +257,14 @@ func TestRouteAdmissionWithoutGlobalConfig(t *testing.T) {
 				}
 				require.Nil(t, h.GetLocalResponse())
 				require.Len(t, calls, 1)
-				if tc.operation != "usage" {
-					require.Equal(t, "outbound|443||wujieai-pref.dns", calls[0].Upstream)
-				}
+				require.Equal(t, "outbound|443||wujieai-pref.dns", calls[0].Upstream)
 				require.Contains(t, calls[0].Headers, [2]string{":path", tc.path})
-				if tc.operation == "usage" {
-					require.Contains(t, calls[0].Headers, [2]string{":method", "GET"})
-					require.Equal(t, "outbound|8080||onepiece-open-platform-internal.dns", calls[0].Upstream)
-					require.Contains(t, calls[0].Headers, [2]string{"gate-api-key", "fixture"})
-					require.Contains(t, calls[0].Headers, [2]string{"X-Wujie-Team-Id", selected})
-					require.Contains(t, calls[0].Headers, [2]string{"X-Wujie-Model-Request-Id", "test-request"})
-					require.Empty(t, calls[0].Body)
-					h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"receipt":"dc7e6b06-4119-4372-afbd-e617b1078be7","teamId":"57","teamUuid":"`+selected+`"}`))
+				if tc.path == admission {
+					require.Contains(t, calls[0].Headers, [2]string{":method", "POST"})
+					require.Contains(t, calls[0].Headers, [2]string{":authority", "pref-gate.wujieai.com"})
+					require.Contains(t, calls[0].Headers, [2]string{"request-id", "test-request"})
+					require.JSONEq(t, `{"teamUuid":"`+selected+`"}`, string(calls[0].Body))
+					h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"teamId":"57","teamUuid":"`+selected+`"}`))
 					require.Nil(t, h.GetLocalResponse())
 					id, err := proxywasm.GetProperty([]string{teamIDProperty})
 					require.NoError(t, err)

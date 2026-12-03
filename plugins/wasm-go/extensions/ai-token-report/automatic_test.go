@@ -167,7 +167,6 @@ func TestReportingWithoutTeamService(t *testing.T) {
 			{"old balance with personal request", "", "", false, false, false, false},
 			{"new balance with personal request", teambilling.PersonalOperation, "", false, false, false, false},
 			{"admitted team", "usage", "57", false, true, false, false},
-			{"missing service receipt", "usage", "57", false, true, false, true},
 			{"missing admitted team", "usage", "", false, true, false, true},
 			{"legacy team selector without admission", "", "", true, false, false, true},
 			{"v2 without admission", "", "", false, true, false, true},
@@ -188,9 +187,6 @@ func TestReportingWithoutTeamService(t *testing.T) {
 				}
 				if tc.teamID != "" {
 					require.NoError(t, h.SetProperty([]string{teambilling.AdmissionRequestIDProperty}, []byte("receipt-1")))
-					if tc.name != "missing service receipt" {
-						require.NoError(t, h.SetProperty([]string{teambilling.AdmissionReceiptProperty}, []byte("dc7e6b06-4119-4372-afbd-e617b1078be7")))
-					}
 					require.NoError(t, h.SetProperty([]string{"wasm.teamId"}, []byte(tc.teamID)))
 				}
 				headers := [][2]string{{":authority", "model.test"}, {":method", "POST"}, {":path", "/v1/chat/completions"}, {OriginalAPIKey, "fixture"}, {"request-id", "receipt-1"}}
@@ -230,10 +226,10 @@ func TestReportingWithoutTeamService(t *testing.T) {
 				require.NoError(t, json.Unmarshal(calls[0].Body, &body))
 				require.Equal(t, "receipt-1", body.RequestId)
 				if tc.teamID != "" {
-					require.Equal(t, "outbound|443||wujieai-pref.dns", calls[0].Upstream)
-					require.Contains(t, calls[0].Headers, [2]string{":path", "/open-platform-private/model/usage/report"})
-					require.Zero(t, body.TeamID)
-					require.Equal(t, "dc7e6b06-4119-4372-afbd-e617b1078be7", body.AdmissionReceipt)
+					require.Equal(t, "outbound|8080||onepiece-open-platform-internal.dns", calls[0].Upstream)
+					require.Contains(t, calls[0].Headers, [2]string{":path", "/internal/model/usage/team-report"})
+					require.EqualValues(t, 57, body.TeamID)
+					require.NotContains(t, string(calls[0].Body), "admissionReceipt")
 				} else {
 					require.Equal(t, "outbound|443||wujieai-pref.dns", calls[0].Upstream)
 					require.Contains(t, calls[0].Headers, [2]string{":path", "/open-platform-private/model/usage/report"})

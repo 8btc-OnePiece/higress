@@ -45,23 +45,13 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 		{":method", http.MethodPost}, {":authority", endpoint.Host}, {":path", endpoint.RequestURI()},
 		{"Authorization", "Bearer " + apiKey}, {"Content-Type", "application/json"},
 	}
-	cluster := config.checkClient.ClusterName()
 	if binding := config.fallback; binding != nil {
-		if teamUUID == nil || binding.RequestID == "" || len(binding.RequestID) > 128 {
+		if teamUUID == nil || !validFallbackRequestID(binding.RequestID) || len(binding.RequestID) > 128 {
 			return teamAdmissionError(http.StatusBadRequest)
 		}
-		internal := wrapper.FQDNCluster{FQDN: teambilling.InternalTeamService, Port: 8080}
-		cluster = internal.ClusterName()
-		headers = [][2]string{
-			{":method", http.MethodGet}, {":authority", internal.HostName()}, {":path", teambilling.InternalTeamPath},
-			{"gate-api-key", apiKey}, {"X-Wujie-Team-Id", *teamUUID}, {"X-Wujie-Model-Request-Id", binding.RequestID},
-		}
-		if err := proxywasm.SetProperty([]string{teambilling.AdmissionRequestIDProperty}, []byte(binding.RequestID)); err != nil {
-			return teamAdmissionError(http.StatusServiceUnavailable)
-		}
-		body = nil
+		headers = append(headers, [2]string{"request-id", binding.RequestID})
 	}
-	_, err := proxywasm.DispatchHttpCall(cluster, headers, body, nil, uint32(config.apiTimeout), func(_, bodySize, _ int) {
+	_, err := proxywasm.DispatchHttpCall(config.checkClient.ClusterName(), headers, body, nil, uint32(config.apiTimeout), func(_, bodySize, _ int) {
 		status := teamAdmissionStatus()
 		if status != http.StatusOK {
 			teamAdmissionError(status)
@@ -76,17 +66,10 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 			TeamID           string `json:"teamId"`
 			TeamUUID         string `json:"teamUuid"`
 			PersonalOwnerUID string `json:"personalOwnerUid"`
-			Receipt          string `json:"receipt"`
 		}
 		if err := json.Unmarshal(body, &result); err != nil {
 			teamAdmissionError(http.StatusServiceUnavailable)
 			return
-		}
-		if config.fallback != nil {
-			if !canonicalTeamUUID.MatchString(result.Receipt) || proxywasm.SetProperty([]string{teambilling.AdmissionReceiptProperty}, []byte(result.Receipt)) != nil {
-				teamAdmissionError(http.StatusServiceUnavailable)
-				return
-			}
 		}
 		if config.teamRouteMode != "" && (!canonicalTeamUUID.MatchString(result.TeamUUID) ||
 			(teamUUID != nil && !strings.EqualFold(*teamUUID, result.TeamUUID))) {
@@ -145,6 +128,12 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 			}
 			binding.TeamUUID, binding.TeamID = result.TeamUUID, result.TeamID
 			if !binding.save() {
+				teamAdmissionError(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		if binding := config.fallback; binding != nil {
+			if err := proxywasm.SetProperty([]string{teambilling.AdmissionRequestIDProperty}, []byte(binding.RequestID)); err != nil {
 				teamAdmissionError(http.StatusServiceUnavailable)
 				return
 			}

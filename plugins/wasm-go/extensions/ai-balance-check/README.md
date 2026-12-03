@@ -6,9 +6,9 @@ The AI Balance Check plugin is a Higress WASM plugin that validates user balance
 
 ## 预发自营模型的自动团队准入
 
-模型路由沿用原有的个人余额规则。个人请求使用规则中的余额地址，OnePiece 按迁移状态检查个人余额或默认团队余额。带团队选择的模型请求通过服务来源 `onepiece-open-platform-internal.dns:8080` 调用 `GET /internal/model/usage/team-report`。OnePiece 用原 API Key 解析用户，向 Claw 核验团队与余额，将请求号、用户、Key 和团队绑定到回执。该内网路径的 GET 与 POST 均由 RedLine 的 InternalTeamUsageFilter 阻止对外转发。
+模型路由沿用已有余额规则。个人请求使用原个人余额接口，由 OnePiece 按迁移状态检查对应钱包。指定团队时，插件用原 API Key 调用同一网关域名下已有的 Claw `POST /wj-open/v2/claw/internal/aipc/teams/billing-admission`，核验团队成员资格和余额。请求号与准入返回的团队保存在 Envoy 请求上下文中。主备切换时用原团队重新准入，校验归属后继续执行。
 
-配套发布时先核对内网服务来源指向同环境的 Open Platform、回执表 `open_model_admission` 已建、上述 GET 在公网入口返回 404，再成对升级余额与上报插件。凭据沿用请求已有的 API Key。Wasm VM 和后端均无需配置共享密钥。已有全局 `teamApiUrl` 的环境继续按原 Claw 接口准入。
+同批更新余额和用量插件。测试环境的团队用量沿用内网 Open Platform 服务来源，业务 YAML、数据库和部署凭据均无需新增配置。
 
 ## Features
 

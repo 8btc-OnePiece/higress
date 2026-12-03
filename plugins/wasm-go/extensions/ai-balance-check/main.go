@@ -123,6 +123,7 @@ func parseRuleConfig(raw gjson.Result, global BalanceCheckConfig, config *Balanc
 			if err := declareRouteFallback(); err != nil {
 				return fmt.Errorf("declare request-scoped fallback state: %w", err)
 			}
+			endpoint.Path = "/wj-open/v2/claw/internal/aipc/teams/billing-admission"
 			config.routeAdmission = &BalanceCheckConfig{
 				checkClient: config.checkClient, teamEndpoint: endpoint, teamRouteMode: "compat", apiTimeout: config.apiTimeout,
 			}

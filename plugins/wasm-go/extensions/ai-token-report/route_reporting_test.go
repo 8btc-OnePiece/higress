@@ -16,7 +16,7 @@ func TestRouteReporting(t *testing.T) {
 	const globalService = `"teamReportService":"global-team.dns",`
 	const routeURL = `"reportApiUrl":"https://billing.test/route/report","reportServiceName":"route-billing",`
 	const routeSource = `"source":{"headerName":"x-app","allowedValues":["desktop"],"fallbackValue":"other"}`
-	const defaultCluster = "outbound|443||route-billing.dns"
+	const defaultCluster = "outbound|8080||onepiece-open-platform-internal.dns"
 	const globalCluster = "outbound|8080||global-team.dns"
 	const personalCluster = "outbound|443||route-billing.dns"
 
@@ -24,10 +24,8 @@ func TestRouteReporting(t *testing.T) {
 		for _, tc := range []struct {
 			name, global, rule, operation, teamID, cluster, app, wantSource string
 		}{
-			{"old global admission and route only", "", routeURL, "usage", "57", "outbound|8080||onepiece-open-platform-internal.dns", "desktop", "desktop"},
 			{"route only", "", routeURL, "usage", "57", defaultCluster, "desktop", "desktop"},
 			{"global URL and route source", globalURL, routeURL, "usage", "57", defaultCluster, "desktop", "desktop"},
-			{"new receipt with explicit private service", globalService, routeURL, "usage", "57", globalCluster, "desktop", "desktop"},
 			{"inherited explicit team service", globalService, routeURL, "usage", "57", globalCluster, "desktop", "desktop"},
 			{"route only with explicit team service", "", routeURL + `"teamReportService":"route-team.dns",`, "usage", "57", "outbound|8080||route-team.dns", "desktop", "desktop"},
 			{"route team service overrides global", globalService, routeURL + `"teamReportService":"route-team.dns",`, "usage", "57", "outbound|8080||route-team.dns", "desktop", "desktop"},
@@ -51,9 +49,6 @@ func TestRouteReporting(t *testing.T) {
 						require.NoError(t, h.SetProperty([]string{k}, []byte(v)))
 					}
 				}
-				if tc.teamID != "" && (tc.cluster == defaultCluster || tc.name == "new receipt with explicit private service") {
-					require.NoError(t, h.SetProperty([]string{teambilling.AdmissionReceiptProperty}, []byte("dc7e6b06-4119-4372-afbd-e617b1078be7")))
-				}
 				h.CallOnRequestHeaders(id, [][2]string{{":method", "POST"}, {":authority", "model.test"}, {":path", "/v1/chat/completions"},
 					{OriginalAPIKey, "fixture"}, {"request-id", " - "}, {"x-request-id", "receipt"}, {"x-app", tc.app}, {"x-global", "global"}}, false)
 				if tc.cluster == "" {
@@ -66,6 +61,10 @@ func TestRouteReporting(t *testing.T) {
 					return
 				}
 				require.Nil(t, h.GetSentLocalResponse(id))
+				if tc.name == "route only" {
+					// Response processing and delivery retries keep the team admitted on this request.
+					require.NoError(t, h.SetProperty([]string{"wasm.teamId"}, []byte("98")))
+				}
 				h.CallOnResponseHeaders(id, [][2]string{{":status", "200"}, {"content-type", "application/json"}}, false)
 				h.CallOnResponseBody(id, []byte(`{"model":"model","usage":{"total_tokens":7,"prompt_tokens":3,"completion_tokens":4}}`), true)
 				calls := h.GetCalloutAttributesFromContext(id)
@@ -80,22 +79,12 @@ func TestRouteReporting(t *testing.T) {
 					require.Empty(t, calls)
 					calls, wantTeam, wantPath = queued, 57, "/internal/model/usage/team-report"
 				}
-				if tc.teamID != "" && (tc.cluster == defaultCluster || tc.name == "new receipt with explicit private service") {
-					wantPath = "/route/report"
-					if tc.name == "new receipt with explicit private service" {
-						wantPath = "/model/usage/report"
-					}
-					wantTeam = 0
-				}
 				require.Len(t, calls, 1)
 				require.Equal(t, tc.cluster, calls[0].Upstream)
 				require.Contains(t, calls[0].Headers, [2]string{":path", wantPath})
 				var report TokenUsageReportRequest
 				require.NoError(t, json.Unmarshal(calls[0].Body, &report))
 				require.Equal(t, wantTeam, report.TeamID)
-				if tc.teamID != "" && (tc.cluster == defaultCluster || tc.name == "new receipt with explicit private service") {
-					require.Equal(t, "dc7e6b06-4119-4372-afbd-e617b1078be7", report.AdmissionReceipt)
-				}
 				require.Equal(t, tc.wantSource, report.ProductSource)
 				require.Equal(t, "receipt", report.RequestId)
 				require.EqualValues(t, 7, report.TotalToken)

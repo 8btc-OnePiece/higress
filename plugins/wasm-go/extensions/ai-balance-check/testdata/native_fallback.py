@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 TEAM = "9943d4d9-d20b-49db-809d-88586f950fc7"
 MODEL = "/v1/chat/completions"
 PERSONAL = "/wj-open/v2/account/aipc/credit/status"
-ADMIT = "/internal/model/usage/team-report"
+ADMIT = "/wj-open/v2/claw/internal/aipc/teams/billing-admission"
 
 
 class Backend(BaseHTTPRequestHandler):
@@ -24,8 +24,8 @@ class Backend(BaseHTTPRequestHandler):
         status, result = 200, b"{}"
         if self.path == PERSONAL:
             result = b"true"
-        elif self.command == "GET" and self.path == ADMIT:
-            result = json.dumps({"receipt": "dc7e6b06-4119-4372-afbd-e617b1078be7", "teamId": "57", "teamUuid": TEAM}).encode()
+        elif self.command == "POST" and self.path == ADMIT:
+            result = json.dumps({"teamId": "57", "teamUuid": TEAM}).encode()
         elif self.path == MODEL:
             status = 200 if self.headers.get("x-higress-fallback-from") else 503
         else:
@@ -54,10 +54,9 @@ def check_call(port, server, headers, team):
     assert [e[1] for e in events] == [check, MODEL, check, MODEL], events
     for method, _, fields, body in events[::2]:
         if team:
-            assert method == "GET" and not body
-            assert fields["gate-api-key"] == "fixture"
-            assert fields["X-Wujie-Team-Id"] == TEAM
-            assert fields["X-Wujie-Model-Request-Id"] == "native-fallback"
+            assert method == "POST" and json.loads(body) == {"teamUuid": TEAM}
+            assert fields["Authorization"] == "Bearer fixture"
+            assert fields["request-id"] == "native-fallback"
         else:
             assert method == "GET" and fields["Authorization"] == "Bearer fixture"
     for _, _, fields, body in events[1::2]:

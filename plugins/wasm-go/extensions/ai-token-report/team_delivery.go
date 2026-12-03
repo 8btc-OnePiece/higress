@@ -2,8 +2,8 @@ package main
 
 import (
 	"net/http"
-	"regexp"
 
+	"github.com/alibaba/higress/plugins/wasm-go/pkg/teambilling"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 	"github.com/higress-group/wasm-go/pkg/log"
 	"github.com/higress-group/wasm-go/pkg/wrapper"
@@ -13,8 +13,6 @@ import (
 // Reserve before upstream execution. A slow receiver applies backpressure to new
 // paid requests rather than evicting events that already represent consumption.
 const maxPendingTeamReports = 1024
-
-var validAdmissionReceipt = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`).MatchString
 
 // Configuration parsing runs synchronously in one Wasm VM. Streams keep the
 // destination they reserved even when the root context reloads its rules.
@@ -28,8 +26,6 @@ type deliveryBuffer struct {
 }
 
 type deliveryDestination struct {
-	path    string
-	receipt bool
 	cluster wrapper.FQDNCluster
 	timeout uint32
 }
@@ -53,19 +49,17 @@ func (b *deliveryBuffer) registerTick() {
 	}
 }
 
-func (b *deliveryBuffer) destination(cluster *wrapper.FQDNCluster, timeout uint32, path string, receipt bool) *teamDelivery {
-	key := deliveryDestination{cluster: *cluster, timeout: timeout, path: path, receipt: receipt}
+func (b *deliveryBuffer) destination(cluster *wrapper.FQDNCluster, timeout uint32) *teamDelivery {
+	key := deliveryDestination{cluster: *cluster, timeout: timeout}
 	if existing := b.destinations[key]; existing != nil {
 		return existing
 	}
-	q := &teamDelivery{cluster: cluster, timeout: timeout, path: path, receipt: receipt, buffer: b}
+	q := &teamDelivery{cluster: cluster, timeout: timeout, buffer: b}
 	b.destinations[key] = q
 	return q
 }
 
 type teamDelivery struct {
-	path    string
-	receipt bool
 	cluster *wrapper.FQDNCluster
 	timeout uint32
 	buffer  *deliveryBuffer
@@ -102,7 +96,7 @@ func (b *deliveryBuffer) flush() {
 		e.sending = true
 		_, err := proxywasm.DispatchHttpCall(q.cluster.ClusterName(), [][2]string{
 			{":method", http.MethodPost}, {":authority", q.cluster.HostName()},
-			{":path", q.path}, {"content-type", "application/json"},
+			{":path", teambilling.InternalTeamPath}, {"content-type", "application/json"},
 		}, e.body, nil, q.timeout, func(_, size, _ int) {
 			headers, _ := proxywasm.GetHttpCallResponseHeaders()
 			for _, h := range headers {

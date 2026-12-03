@@ -71,7 +71,6 @@ type TokenUsageReportRequest struct {
 	TokenUsage    string `json:"tokenUsage"`
 	// Wujie business task id (OPE-8474), plain numeric string read from wujie_task_id header.
 	// omitempty: header absent/empty -> field not sent (Onepiece falls back to requestId dedup).
-	AdmissionReceipt string `json:"admissionReceipt,omitempty"`
 	TaskId           string `json:"taskId,omitempty"`
 	TeamID           int64  `json:"teamId,omitempty"`
 	PersonalOwnerUID int64  `json:"personalOwnerUid,omitempty"`
@@ -79,10 +78,7 @@ type TokenUsageReportRequest struct {
 
 // TokenUsageReportConfig holds the configuration for token usage reporting
 type TokenUsageReportConfig struct {
-	deliveryBuffer        *deliveryBuffer
 	automaticDelivery     *teamDelivery
-	reportDestination     *wrapper.FQDNCluster
-	reportPath            string
 	inferMissingOperation bool
 	delivery              *teamDelivery
 	reportClient          wrapper.HttpClient
@@ -141,28 +137,24 @@ func parseRuleConfig(raw gjson.Result, global TokenUsageReportConfig, config *To
 func (config *TokenUsageReportConfig) configureAutomaticDelivery(inherited *teamDelivery, raw gjson.Result) {
 	cluster := config.teamReportCluster
 	timeout := uint32(config.reportTimeout)
-	path := "/internal/model/usage/team-report"
-	receipt := false
-	if inherited != nil && !raw.Get("reportTimeout").Exists() {
-		timeout = inherited.timeout
-	}
-	if cluster == nil {
-		switch {
-		case inherited != nil && !inherited.receipt:
+	if inherited != nil {
+		if cluster == nil {
 			cluster = inherited.cluster
-		case config.reportDestination != nil:
-			cluster, path, receipt = config.reportDestination, config.reportPath, true
-		case inherited != nil:
-			cluster, path, receipt = inherited.cluster, inherited.path, inherited.receipt
-		default:
-			return
+		}
+		if !raw.Get("reportTimeout").Exists() {
+			timeout = inherited.timeout
 		}
 	}
-	config.automaticDelivery = parsingDelivery.destination(cluster, timeout, path, receipt)
+	if cluster == nil {
+		if config.reportApiUrl == "" {
+			return
+		}
+		cluster = &wrapper.FQDNCluster{FQDN: teambilling.InternalTeamService, Port: 8080}
+	}
+	config.automaticDelivery = parsingDelivery.destination(cluster, timeout)
 }
 
 func parseConfig(json gjson.Result, config *TokenUsageReportConfig, hasInheritedDelivery bool) error {
-	config.deliveryBuffer = parsingDelivery
 	if previous := json.Get("teamUnlistedPathConfig"); previous.Exists() {
 		if !previous.IsObject() || previous.Get("teamUnlistedPathConfig").Exists() {
 			return fmt.Errorf("teamUnlistedPathConfig must be a flat original policy")
@@ -247,8 +239,6 @@ func parseConfig(json gjson.Result, config *TokenUsageReportConfig, hasInherited
 		}
 	}
 
-	config.reportDestination = &wrapper.FQDNCluster{FQDN: config.reportServiceName + ".dns", Port: port, Host: parsedUrl.Host}
-	config.reportPath = parsedUrl.RequestURI()
 	// Create HTTP client using DnsCluster
 	config.reportClient = wrapper.NewClusterClient(wrapper.DnsCluster{
 		ServiceName: config.reportServiceName,
@@ -451,37 +441,14 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 		if identity.userKey == "" {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
 		}
-		boundID, modeErr := proxywasm.GetProperty([]string{teambilling.AdmissionRequestIDProperty})
-		if modeErr == nil {
+		boundID, boundErr := proxywasm.GetProperty([]string{teambilling.AdmissionRequestIDProperty})
+		if boundErr == nil {
 			identity.requestID = string(boundID)
 		}
-		if (modeErr != nil && modeErr != types.ErrorStatusNotFound) || identity.requestID == "" {
+		if (boundErr != nil && boundErr != types.ErrorStatusNotFound) || identity.requestID == "" {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
-		}
-		receipt, receiptErr := proxywasm.GetProperty([]string{teambilling.AdmissionReceiptProperty})
-		if receiptErr != nil && receiptErr != types.ErrorStatusNotFound {
-			return rejectTeamUsage(http.StatusServiceUnavailable)
-		}
-		hasReceipt := receiptErr == nil
-		if (modeErr == nil || hasReceipt) && !validAdmissionReceipt(string(receipt)) {
-			return rejectTeamUsage(http.StatusServiceUnavailable)
-		}
-		if hasReceipt {
-			ctx.SetContext("modelAdmissionReceipt", string(receipt))
-		}
-		if hasReceipt && config.delivery == nil {
-			config.delivery = config.deliveryBuffer.destination(config.teamReportCluster, uint32(config.reportTimeout), "/model/usage/report", true)
 		}
 		if config.delivery != nil {
-			queue := config.delivery
-			if queue.receipt && !hasReceipt {
-				internal := &wrapper.FQDNCluster{FQDN: teambilling.InternalTeamService, Port: 8080}
-				config.delivery = queue.buffer.destination(internal, queue.timeout, teambilling.InternalTeamPath, false)
-			} else if !queue.receipt && hasReceipt {
-				// An explicitly configured private receiver accepts the same verified report DTO.
-				config.delivery = queue.buffer.destination(queue.cluster, queue.timeout, "/model/usage/report", true)
-			}
-			ctx.SetContext("streamReportConfig", &config)
 			event := config.delivery.reserve(identity.requestID)
 			if event == nil {
 				return rejectTeamUsage(http.StatusServiceUnavailable)
@@ -895,11 +862,6 @@ func reportTokenUsage(config TokenUsageReportConfig, ctx wrapper.HttpContext, mo
 		TaskId:           identity.taskID,
 		TeamID:           teamID,
 		PersonalOwnerUID: personalOwnerUID,
-	}
-
-	if receipt := ctx.GetStringContext("modelAdmissionReceipt", ""); receipt != "" {
-		reportReq.AdmissionReceipt = receipt
-		reportReq.TeamID = 0
 	}
 
 	// Marshal request body
