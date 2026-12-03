@@ -275,9 +275,16 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	} else {
 		value, err := proxywasm.GetProperty([]string{teambilling.OperationProperty})
 		operation = string(value)
-		if err == types.ErrorStatusNotFound && config.autoReport != nil && config.autoReport.inferMissingOperation {
-			// An older balance filter has no marker. Guard catalog routes until admission is ready.
-			operation, err = teambilling.Operation()
+		if err == types.ErrorStatusNotFound {
+			// A recreated stream inherits its billing state but must pass the standby
+			// balance filter before it can use either reporting path.
+			if _, stateErr := proxywasm.GetProperty([]string{teambilling.RouteFallbackProperty}); stateErr != types.ErrorStatusNotFound {
+				return rejectTeamUsage(http.StatusServiceUnavailable)
+			}
+			if config.autoReport != nil && config.autoReport.inferMissingOperation {
+				// An older balance filter has no marker. Guard catalog routes until admission is ready.
+				operation, err = teambilling.Operation()
+			}
 		}
 		if err != nil && err != types.ErrorStatusNotFound {
 			return rejectTeamUsage(http.StatusServiceUnavailable)

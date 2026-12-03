@@ -10,6 +10,7 @@ import (
 )
 
 const OperationProperty = "wasm.wujieTeamBillingOperation"
+const RouteFallbackProperty = "wujieModelRouteBilling"
 const PersonalOperation = "personal"
 const BananaSKU = "gemini-3.1-flash-image-preview-times"
 const SearchSKU = "deepseek-search"

@@ -236,7 +236,7 @@ func TestRouteAdmissionWithoutGlobalConfig(t *testing.T) {
 			{"business headers stay route-local", "business", "", selected, personal, "", 0},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				h, status := test.NewTestHost([]byte(config))
+				h, status := newRouteBillingHost(t, config)
 				defer h.Reset()
 				require.Equal(t, types.OnPluginStartStatusOK, status)
 				require.NoError(t, h.SetRouteName(tc.route))

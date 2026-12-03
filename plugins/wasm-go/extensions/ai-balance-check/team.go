@@ -92,6 +92,7 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 			teamAdmissionError(http.StatusServiceUnavailable)
 			return
 		}
+		ctx.DisableReroute()
 		if config.teamFallback == "source" && !snapshotModelFallback(config.teamSigningKey, result.TeamUUID, apiKey) {
 			teamAdmissionError(http.StatusServiceUnavailable)
 			return
@@ -114,6 +115,17 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 		if err := proxywasm.SetProperty([]string{teamIDProperty}, []byte(strconv.FormatInt(teamID, 10))); err != nil {
 			teamAdmissionError(http.StatusServiceUnavailable)
 			return
+		}
+		if binding := config.fallback; binding != nil && config.teamSettlement == "usage" {
+			if binding.TeamID != "" && binding.TeamID != result.TeamID {
+				teamAdmissionError(http.StatusServiceUnavailable)
+				return
+			}
+			binding.TeamUUID, binding.TeamID = result.TeamUUID, result.TeamID
+			if !binding.save() {
+				teamAdmissionError(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		ctx.SetContext(CtxKeyBalanceChecked, true)
 		_ = proxywasm.ResumeHttpRequest()

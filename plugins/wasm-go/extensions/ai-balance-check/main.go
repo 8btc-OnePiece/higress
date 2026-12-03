@@ -38,6 +38,7 @@ type OpenAIError struct {
 type BalanceCheckConfig struct {
 	autoAdmission         *BalanceCheckConfig
 	routeAdmission        *BalanceCheckConfig
+	fallback              *routeFallback
 	checkClient           wrapper.HttpClient
 	apiUrl                string
 	serviceName           string
@@ -119,6 +120,9 @@ func parseRuleConfig(raw gjson.Result, global BalanceCheckConfig, config *Balanc
 	if config.autoAdmission == nil && config.teamEndpoint == nil && !config.teamVersionGuardOnly && config.teamPaidPaths == nil {
 		endpoint, err := url.Parse(config.apiUrl)
 		if err == nil && endpoint.Scheme == "https" && endpoint.User == nil && endpoint.RequestURI() == "/wj-open/v2/account/aipc/credit/status" && endpoint.Fragment == "" {
+			if err := declareRouteFallback(); err != nil {
+				return fmt.Errorf("declare request-scoped fallback state: %w", err)
+			}
 			endpoint.Path = "/wj-open/v2/claw/internal/aipc/teams/billing-admission"
 			config.routeAdmission = &BalanceCheckConfig{
 				checkClient: config.checkClient, teamEndpoint: endpoint, teamRouteMode: "compat", apiTimeout: config.apiTimeout,
@@ -308,24 +312,8 @@ func sendErrorResponse(ctx wrapper.HttpContext, config *BalanceCheckConfig, mess
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config BalanceCheckConfig) types.Action {
-	if config.routeAdmission != nil {
-		route, _ := proxywasm.GetProperty([]string{"route_name"})
-		if teambilling.IsManagedRoute(string(route)) {
-			_, versionErr := proxywasm.GetHttpRequestHeader("X-Wujie-Billing-Version")
-			_, selectorErr := proxywasm.GetHttpRequestHeader(teamUUIDHeader)
-			if versionErr == types.ErrorStatusNotFound && selectorErr == types.ErrorStatusNotFound {
-				origin, _ := proxywasm.GetHttpRequestHeader("x-higress-fallback-from")
-				proof, _ := proxywasm.GetHttpRequestHeader(fallbackProofHeader)
-				if origin != "" || proof != "" {
-					return teamAdmissionError(http.StatusServiceUnavailable)
-				}
-				if err := proxywasm.SetProperty([]string{teambilling.OperationProperty}, []byte(teambilling.PersonalOperation)); err != nil {
-					return teamAdmissionError(http.StatusServiceUnavailable)
-				}
-			} else {
-				config.autoAdmission = config.routeAdmission
-			}
-		}
+	if action := prepareRouteFallback(&config); action != types.ActionContinue {
+		return action
 	}
 	// Only shared Open Platform submission routes need the task body.
 	var op string
@@ -413,6 +401,9 @@ func admitOperation(ctx wrapper.HttpContext, config BalanceCheckConfig, operatio
 			if err := proxywasm.SetProperty([]string{teambilling.OperationProperty}, []byte(op)); err != nil {
 				return teamAdmissionError(http.StatusServiceUnavailable)
 			}
+			if binding := config.autoAdmission.fallback; binding != nil && binding.TeamID != "" && op != "usage" {
+				return teamAdmissionError(http.StatusServiceUnavailable)
+			}
 			if op == "read" {
 				return types.ActionContinue
 			}
@@ -479,6 +470,7 @@ func admitOperation(ctx wrapper.HttpContext, config BalanceCheckConfig, operatio
 		if config.teamSettlement == "unavailable" {
 			return teamAdmissionError(http.StatusServiceUnavailable)
 		}
+		ctx.DisableReroute()
 		for _, header := range []string{admittedTeamHeader, admittedTeamUUIDHeader, signatureHeader, timestampHeader} {
 			if err := proxywasm.RemoveHttpRequestHeader(header); err != nil && err != types.ErrorStatusNotFound {
 				return teamAdmissionError(http.StatusServiceUnavailable)
@@ -489,6 +481,9 @@ func admitOperation(ctx wrapper.HttpContext, config BalanceCheckConfig, operatio
 			return teamAdmissionError(http.StatusServiceUnavailable)
 		}
 		redirectOrigin, _ := proxywasm.GetHttpRequestHeader("x-higress-fallback-from")
+		if binding := config.fallback; binding != nil && binding.TeamID != "" {
+			return checkTeamAdmission(ctx, config, &binding.TeamUUID)
+		}
 		if config.teamRouteMode != "" && config.teamFallback != "target" && (proof != "" || redirectOrigin != "") {
 			return teamAdmissionError(http.StatusServiceUnavailable)
 		}
