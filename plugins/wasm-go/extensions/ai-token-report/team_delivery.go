@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 
+	"github.com/alibaba/higress/plugins/wasm-go/pkg/teambilling"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 	"github.com/higress-group/wasm-go/pkg/log"
 	"github.com/higress-group/wasm-go/pkg/wrapper"
@@ -13,59 +14,105 @@ import (
 // paid requests rather than evicting events that already represent consumption.
 const maxPendingTeamReports = 1024
 
+// Configuration parsing runs synchronously in one Wasm VM. Streams keep the
+// destination they reserved even when the root context reloads its rules.
+var parsingDelivery *deliveryBuffer
+
+type deliveryBuffer struct {
+	tickRegistered bool
+	pending        map[*teamEvent]struct{}
+	destinations   map[deliveryDestination]*teamDelivery
+	tick           uint64
+}
+
+type deliveryDestination struct {
+	cluster wrapper.FQDNCluster
+	timeout uint32
+}
+
+func prepareTeamDelivery(ctx wrapper.PluginContext) error {
+	buffer, _ := ctx.GetContext("teamDeliveryBuffer").(*deliveryBuffer)
+	if buffer == nil {
+		buffer = &deliveryBuffer{pending: make(map[*teamEvent]struct{})}
+		ctx.SetContext("teamDeliveryBuffer", buffer)
+	}
+	buffer.tickRegistered = false
+	buffer.destinations = make(map[deliveryDestination]*teamDelivery)
+	parsingDelivery = buffer
+	return nil
+}
+
+func (b *deliveryBuffer) registerTick() {
+	if !b.tickRegistered {
+		wrapper.RegisterTickFunc(0, b.flush)
+		b.tickRegistered = true
+	}
+}
+
+func (b *deliveryBuffer) destination(cluster *wrapper.FQDNCluster, timeout uint32) *teamDelivery {
+	key := deliveryDestination{cluster: *cluster, timeout: timeout}
+	if existing := b.destinations[key]; existing != nil {
+		return existing
+	}
+	q := &teamDelivery{cluster: cluster, timeout: timeout, buffer: b}
+	b.destinations[key] = q
+	return q
+}
+
 type teamDelivery struct {
 	cluster *wrapper.FQDNCluster
 	timeout uint32
-	pending map[*teamEvent]struct{}
-	tick    uint64
+	buffer  *deliveryBuffer
 }
 
 type teamEvent struct {
-	id      string
-	body    []byte
-	sending bool
-	next    uint64
-	delay   uint64
+	destination *teamDelivery
+	id          string
+	body        []byte
+	sending     bool
+	next        uint64
+	delay       uint64
 }
 
 func (q *teamDelivery) reserve(id string) *teamEvent {
-	if len(q.pending) >= maxPendingTeamReports {
+	if len(q.buffer.pending) >= maxPendingTeamReports {
 		return nil
 	}
-	e := &teamEvent{id: id}
-	q.pending[e] = struct{}{}
+	e := &teamEvent{id: id, destination: q}
+	q.buffer.pending[e] = struct{}{}
 	return e
 }
 
 // Run callouts on the plugin context. The SDK discards callbacks owned by an
 // HTTP stream once its client disconnects, including successful acknowledgements.
-func (q *teamDelivery) flush() {
-	q.tick++
+func (b *deliveryBuffer) flush() {
+	b.tick++
 	sent := 0
-	for e := range q.pending {
-		if len(e.body) == 0 || e.sending || q.tick < e.next {
+	for e := range b.pending {
+		q := e.destination
+		if len(e.body) == 0 || e.sending || b.tick < e.next {
 			continue
 		}
 		e.sending = true
 		_, err := proxywasm.DispatchHttpCall(q.cluster.ClusterName(), [][2]string{
 			{":method", http.MethodPost}, {":authority", q.cluster.HostName()},
-			{":path", "/internal/model/usage/team-report"}, {"content-type", "application/json"},
+			{":path", teambilling.InternalTeamPath}, {"content-type", "application/json"},
 		}, e.body, nil, q.timeout, func(_, size, _ int) {
 			headers, _ := proxywasm.GetHttpCallResponseHeaders()
 			for _, h := range headers {
 				if h[0] == ":status" && h[1] == "200" {
 					reply, err := proxywasm.GetHttpCallResponseBody(0, size)
 					if err == nil && gjson.GetBytes(reply, "data.success").Type == gjson.True &&
-						gjson.GetBytes(reply, "data.requestId").String() == e.id {
-						delete(q.pending, e)
+						(gjson.GetBytes(reply, "data.requestId").String() == e.id || gjson.GetBytes(reply, "data.request_id").String() == e.id) {
+						delete(b.pending, e)
 						return
 					}
 				}
 			}
-			e.retry(q.tick)
+			e.retry(b.tick)
 		})
 		if err != nil {
-			e.retry(q.tick)
+			e.retry(b.tick)
 		}
 		sent++
 		if sent == 32 {

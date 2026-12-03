@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alibaba/higress/plugins/wasm-go/pkg/teambilling"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	"github.com/higress-group/wasm-go/pkg/wrapper"
@@ -40,13 +41,17 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 		TeamUUID *string `json:"teamUuid,omitempty"`
 	}{TeamUUID: teamUUID})
 	// The wrapper logs headers and bodies at info level. Keep this callout private.
-	_, err := proxywasm.DispatchHttpCall(config.checkClient.ClusterName(), [][2]string{
-		{":method", http.MethodPost},
-		{":authority", endpoint.Hostname()},
-		{":path", endpoint.RequestURI()},
-		{"Authorization", "Bearer " + apiKey},
-		{"Content-Type", "application/json"},
-	}, body, nil, uint32(config.apiTimeout), func(_, bodySize, _ int) {
+	headers := [][2]string{
+		{":method", http.MethodPost}, {":authority", endpoint.Host}, {":path", endpoint.RequestURI()},
+		{"Authorization", "Bearer " + apiKey}, {"Content-Type", "application/json"},
+	}
+	if binding := config.fallback; binding != nil {
+		if teamUUID == nil || !validFallbackRequestID(binding.RequestID) || len(binding.RequestID) > 128 {
+			return teamAdmissionError(http.StatusBadRequest)
+		}
+		headers = append(headers, [2]string{"request-id", binding.RequestID})
+	}
+	_, err := proxywasm.DispatchHttpCall(config.checkClient.ClusterName(), headers, body, nil, uint32(config.apiTimeout), func(_, bodySize, _ int) {
 		status := teamAdmissionStatus()
 		if status != http.StatusOK {
 			teamAdmissionError(status)
@@ -92,6 +97,7 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 			teamAdmissionError(http.StatusServiceUnavailable)
 			return
 		}
+		ctx.DisableReroute()
 		if config.teamFallback == "source" && !snapshotModelFallback(config.teamSigningKey, result.TeamUUID, apiKey) {
 			teamAdmissionError(http.StatusServiceUnavailable)
 			return
@@ -114,6 +120,23 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 		if err := proxywasm.SetProperty([]string{teamIDProperty}, []byte(strconv.FormatInt(teamID, 10))); err != nil {
 			teamAdmissionError(http.StatusServiceUnavailable)
 			return
+		}
+		if binding := config.fallback; binding != nil && config.teamSettlement == "usage" {
+			if binding.TeamID != "" && binding.TeamID != result.TeamID {
+				teamAdmissionError(http.StatusServiceUnavailable)
+				return
+			}
+			binding.TeamUUID, binding.TeamID = result.TeamUUID, result.TeamID
+			if !binding.save() {
+				teamAdmissionError(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		if binding := config.fallback; binding != nil {
+			if err := proxywasm.SetProperty([]string{teambilling.AdmissionRequestIDProperty}, []byte(binding.RequestID)); err != nil {
+				teamAdmissionError(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		ctx.SetContext(CtxKeyBalanceChecked, true)
 		_ = proxywasm.ResumeHttpRequest()

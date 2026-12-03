@@ -78,63 +78,81 @@ type TokenUsageReportRequest struct {
 
 // TokenUsageReportConfig holds the configuration for token usage reporting
 type TokenUsageReportConfig struct {
-	autoReport         *TokenUsageReportConfig
-	delivery           *teamDelivery
-	reportClient       wrapper.HttpClient
-	reportApiUrl       string
-	reportServiceName  string
-	reportTimeout      int32
-	disableOpenaiUsage bool
-	teamReportCluster  *wrapper.FQDNCluster
-	requireTeamID      bool
-	unlistedConfig     *TokenUsageReportConfig
-	source             sourceConfig
+	inheritedStandby      bool
+	standbyGuardOnly      bool
+	automaticDelivery     *teamDelivery
+	inferMissingOperation bool
+	delivery              *teamDelivery
+	reportClient          wrapper.HttpClient
+	reportApiUrl          string
+	reportServiceName     string
+	reportTimeout         int32
+	disableOpenaiUsage    bool
+	teamReportCluster     *wrapper.FQDNCluster
+	requireTeamID         bool
+	unlistedConfig        *TokenUsageReportConfig
+	source                sourceConfig
 }
 
 func main() {}
 
 func init() {
-	wrapper.SetCtx(
-		"ai-token-report",
-		wrapper.ParseOverrideConfig(parseGlobalConfig, parseRuleConfig),
-		wrapper.ProcessRequestHeaders(onHttpRequestHeaders),
-		wrapper.ProcessStreamDone(onStreamDone),
-		wrapper.ProcessRequestBody(onHttpRequestBody),
-		wrapper.ProcessResponseHeaders(onHttpResponseHeaders),
-		wrapper.ProcessStreamingResponseBody(onHttpStreamingBody),
-		wrapper.ProcessResponseBody(onHttpResponseBody),
-	)
+	proxywasm.SetVMContext(&reportVM{})
 }
 
 func parseGlobalConfig(raw gjson.Result, config *TokenUsageReportConfig) error {
-	if err := parseConfig(raw, config); err != nil {
+	parsingDelivery.registerTick()
+	if err := parseConfig(raw, config, false); err != nil {
 		return err
 	}
-	if config.teamReportCluster != nil && !config.requireTeamID {
-		team := *config
-		team.requireTeamID = true
-		team.delivery = &teamDelivery{cluster: team.teamReportCluster, timeout: uint32(team.reportTimeout), pending: make(map[*teamEvent]struct{})}
-		wrapper.RegisterTickFunc(0, team.delivery.flush)
-		config.autoReport = &team
+	if !config.requireTeamID {
+		config.inferMissingOperation = config.teamReportCluster != nil
+		config.configureAutomaticDelivery(nil, raw)
 	}
 	return nil
 }
 
 func parseRuleConfig(raw gjson.Result, global TokenUsageReportConfig, config *TokenUsageReportConfig) error {
-	if err := parseConfig(raw, config); err != nil {
+	parsingDelivery.registerTick()
+	if err := parseConfig(raw, config, global.automaticDelivery != nil); err != nil {
 		return err
 	}
-	config.autoReport = global.autoReport
+	config.inferMissingOperation = global.inferMissingOperation
+	// Explicit requireTeamId policies keep their existing direct delivery unless
+	// the global team service already enabled automatic reporting.
+	if !config.requireTeamID || global.inferMissingOperation {
+		config.configureAutomaticDelivery(global.automaticDelivery, raw)
+	}
 	return nil
 }
 
-func parseConfig(json gjson.Result, config *TokenUsageReportConfig) error {
+func (config *TokenUsageReportConfig) configureAutomaticDelivery(inherited *teamDelivery, raw gjson.Result) {
+	cluster := config.teamReportCluster
+	timeout := uint32(config.reportTimeout)
+	if inherited != nil {
+		if cluster == nil {
+			cluster = inherited.cluster
+		}
+		if !raw.Get("reportTimeout").Exists() {
+			timeout = inherited.timeout
+		}
+	}
+	if cluster == nil {
+		if config.reportApiUrl == "" {
+			return
+		}
+		cluster = &wrapper.FQDNCluster{FQDN: teambilling.InternalTeamService, Port: 8080}
+	}
+	config.automaticDelivery = parsingDelivery.destination(cluster, timeout)
+}
+
+func parseConfig(json gjson.Result, config *TokenUsageReportConfig, hasInheritedDelivery bool) error {
 	if previous := json.Get("teamUnlistedPathConfig"); previous.Exists() {
 		if !previous.IsObject() || previous.Get("teamUnlistedPathConfig").Exists() {
 			return fmt.Errorf("teamUnlistedPathConfig must be a flat original policy")
 		}
 		config.unlistedConfig = new(TokenUsageReportConfig)
-		if err := parseConfig(previous, config.unlistedConfig); err != nil {
+		if err := parseConfig(previous, config.unlistedConfig, false); err != nil {
 			return fmt.Errorf("teamUnlistedPathConfig: %w", err)
 		}
 	}
@@ -150,7 +168,7 @@ func parseConfig(json gjson.Result, config *TokenUsageReportConfig) error {
 	if config.requireTeamID && (config.reportApiUrl == "" || config.teamReportCluster == nil) {
 		return fmt.Errorf("reportApiUrl and teamReportService are required on team billing routes")
 	}
-	if config.reportApiUrl == "" && config.teamReportCluster == nil {
+	if config.reportApiUrl == "" && config.teamReportCluster == nil && !hasInheritedDelivery {
 		return nil
 	}
 	var err error
@@ -250,6 +268,9 @@ func rejectTeamUsage(status int) types.Action {
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig) types.Action {
+	if action := checkStandbyReporting(ctx, config); action != types.ActionContinue || config.standbyGuardOnly {
+		return action
+	}
 	path, _ := proxywasm.GetHttpRequestHeader(":path")
 	if measuredOpenAIPath(path) {
 		ctx.SetContext("openAIUsageStream", &usageStream{})
@@ -270,16 +291,29 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	} else {
 		value, err := proxywasm.GetProperty([]string{teambilling.OperationProperty})
 		operation = string(value)
-		if err == types.ErrorStatusNotFound && config.autoReport != nil {
-			// An older balance filter has no marker. Guard catalog routes until admission is ready.
-			operation, err = teambilling.Operation()
+		if err == types.ErrorStatusNotFound {
+			// A recreated stream inherits its billing state but must pass the standby
+			// balance filter before it can use either reporting path.
+			if _, stateErr := proxywasm.GetProperty([]string{teambilling.RouteFallbackProperty}); stateErr != types.ErrorStatusNotFound {
+				return rejectTeamUsage(http.StatusServiceUnavailable)
+			}
+			if config.inferMissingOperation {
+				// An older balance filter has no marker. Guard catalog routes until admission is ready.
+				operation, err = teambilling.Operation()
+			}
 		}
 		if err != nil && err != types.ErrorStatusNotFound {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
 		}
 	}
-	if operation == "configured" {
+	if operation == "configured" || operation == teambilling.PersonalOperation {
 		operation = ""
+	}
+	if operation == "" && !config.requireTeamID && !config.inferMissingOperation && getProviderType() == "" {
+		route, _ := proxywasm.GetProperty([]string{"route_name"})
+		if !teambilling.IsManagedRoute(string(route)) {
+			operation = "external"
+		}
 	}
 	if operation == "external" {
 		operation = ""
@@ -297,8 +331,9 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 		return types.ActionContinue
 	}
 	if operation != "" {
-		if config.autoReport != nil {
-			config = *config.autoReport
+		if config.automaticDelivery != nil {
+			config.delivery = config.automaticDelivery
+			config.teamReportCluster = config.delivery.cluster
 		}
 		if operation != "read" && config.teamReportCluster == nil {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
@@ -317,6 +352,16 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	}
 	if marked && version != "2" {
 		return rejectTeamUsage(http.StatusBadRequest)
+	}
+	// With an older balance filter an unversioned selector is still team intent.
+	// Never send that request through personal reporting on a model ingress.
+	if operation == "" && config.teamReportCluster == nil {
+		if _, err := proxywasm.GetHttpRequestHeader(teamUUIDHeader); err != types.ErrorStatusNotFound {
+			route, _ := proxywasm.GetProperty([]string{"route_name"})
+			if teambilling.IsManagedRoute(string(route)) {
+				return rejectTeamUsage(http.StatusServiceUnavailable)
+			}
+		}
 	}
 	settlement, _ := proxywasm.GetProperty([]string{"wasm.teamBillingSettlement"})
 	perCallModel, _ := proxywasm.GetProperty([]string{"wasm.teamBillingPerCallModel"})
@@ -388,7 +433,14 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 			ctx.SetContext("billingPersonalOwnerUid", uid)
 		}
 		identity := readUsageIdentity()
-		if identity.userKey == "" || identity.requestID == "" {
+		if identity.userKey == "" {
+			return rejectTeamUsage(http.StatusServiceUnavailable)
+		}
+		boundID, boundErr := proxywasm.GetProperty([]string{teambilling.AdmissionRequestIDProperty})
+		if boundErr == nil {
+			identity.requestID = string(boundID)
+		}
+		if (boundErr != nil && boundErr != types.ErrorStatusNotFound) || identity.requestID == "" {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
 		}
 		if config.delivery != nil {
@@ -525,41 +577,7 @@ type usageIdentity struct {
 func readUsageIdentity() usageIdentity {
 	key, _ := proxywasm.GetHttpRequestHeader(OriginalAPIKey)
 	taskID, _ := proxywasm.GetHttpRequestHeader(WujieTaskID)
-	return usageIdentity{userKey: key, requestID: getRequestID(), taskID: taskID}
-}
-
-func getRequestID() string {
-	if value, err := proxywasm.GetHttpRequestHeader("request-id"); err == nil {
-		if requestID := normalizeRequestID(value); requestID != "" {
-			return requestID
-		}
-	}
-
-	if value, err := proxywasm.GetProperty([]string{"wasm.requestId"}); err == nil {
-		if requestID := normalizeRequestID(string(value)); requestID != "" {
-			return requestID
-		}
-	}
-
-	if value, err := proxywasm.GetProperty([]string{"x_request_id"}); err == nil {
-		if requestID := normalizeRequestID(string(value)); requestID != "" {
-			return requestID
-		}
-	}
-
-	if value, err := proxywasm.GetHttpRequestHeader("x-request-id"); err == nil {
-		return normalizeRequestID(value)
-	}
-
-	return ""
-}
-
-func normalizeRequestID(value string) string {
-	requestID := strings.TrimSpace(value)
-	if requestID == "" || requestID == "-" {
-		return ""
-	}
-	return requestID
+	return usageIdentity{userKey: key, requestID: teambilling.RequestID(), taskID: taskID}
 }
 
 func onHttpStreamingBody(ctx wrapper.HttpContext, config TokenUsageReportConfig, data []byte, endOfStream bool) []byte {
@@ -892,7 +910,7 @@ func reportTokenUsage(config TokenUsageReportConfig, ctx wrapper.HttpContext, mo
 
 func onStreamDone(ctx wrapper.HttpContext, config TokenUsageReportConfig) {
 	if event, ok := ctx.GetContext("teamDeliveryEvent").(*teamEvent); ok && event.body == nil {
-		delete(config.forStream(ctx).delivery.pending, event)
+		delete(config.forStream(ctx).delivery.buffer.pending, event)
 	}
 }
 

@@ -215,3 +215,64 @@ func TestExplicitUnavailablePrecedesFreeQuery(t *testing.T) {
 		}
 	})
 }
+
+func TestRouteAdmissionWithoutGlobalConfig(t *testing.T) {
+	const chat = "ai-route-deepseek-v4-flash.internal"
+	const personal = "/wj-open/v2/account/aipc/credit/status"
+	const admission = "/wj-open/v2/claw/internal/aipc/teams/billing-admission"
+	const selected = "9943d4d9-d20b-49db-809d-88586f950fc7"
+	const config = `{"_rules_":[{"_match_route_":["ai-route-deepseek-v4-flash.internal","business"],"serviceName":"wujieai-pref","apiUrl":"https://pref-gate.wujieai.com/wj-open/v2/account/aipc/credit/status","apiTimeout":3000}]}`
+	test.RunTest(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name, route, version, team, path, operation string
+			status                                      uint32
+		}{
+			{"legacy personal", chat, "", "", personal, teambilling.PersonalOperation, 0},
+			{"legacy selected team", chat, "", selected, admission, "usage", 0},
+			{"v2 selected team", chat, "2", selected, admission, "usage", 0},
+			{"v2 missing team", chat, "2", "", "", "", 400},
+			{"malformed team", chat, "", "invalid", "", "", 400},
+			{"unsupported version", chat, "3", selected, "", "", 400},
+			{"business headers stay route-local", "business", "", selected, personal, "", 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, status := newRouteBillingHost(t, config)
+				defer h.Reset()
+				require.Equal(t, types.OnPluginStartStatusOK, status)
+				require.NoError(t, h.SetRouteName(tc.route))
+				headers := [][2]string{{":authority", "model.test"}, {":method", "POST"}, {":path", "/v1/chat/completions"}, {OriginalAPIKey, "fixture"}, {"request-id", " - "}, {"x-request-id", "test-request"}}
+				if tc.version != "" {
+					headers = append(headers, [2]string{"X-Wujie-Billing-Version", tc.version})
+				}
+				if tc.team != "" {
+					headers = append(headers, [2]string{teamUUIDHeader, tc.team})
+				}
+				h.CallOnHttpRequestHeaders(headers)
+				calls := h.GetHttpCalloutAttributes()
+				if tc.status != 0 {
+					require.NotNil(t, h.GetLocalResponse())
+					require.Equal(t, tc.status, h.GetLocalResponse().StatusCode)
+					require.Empty(t, calls)
+					return
+				}
+				require.Nil(t, h.GetLocalResponse())
+				require.Len(t, calls, 1)
+				require.Equal(t, "outbound|443||wujieai-pref.dns", calls[0].Upstream)
+				require.Contains(t, calls[0].Headers, [2]string{":path", tc.path})
+				if tc.path == admission {
+					require.Contains(t, calls[0].Headers, [2]string{":method", "POST"})
+					require.Contains(t, calls[0].Headers, [2]string{":authority", "pref-gate.wujieai.com"})
+					require.Contains(t, calls[0].Headers, [2]string{"request-id", "test-request"})
+					require.JSONEq(t, `{"teamUuid":"`+selected+`"}`, string(calls[0].Body))
+					h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"teamId":"57","teamUuid":"`+selected+`"}`))
+					require.Nil(t, h.GetLocalResponse())
+					id, err := proxywasm.GetProperty([]string{teamIDProperty})
+					require.NoError(t, err)
+					require.Equal(t, "57", string(id))
+				}
+				op, _ := proxywasm.GetProperty([]string{teambilling.OperationProperty})
+				require.Equal(t, tc.operation, string(op))
+			})
+		}
+	})
+}

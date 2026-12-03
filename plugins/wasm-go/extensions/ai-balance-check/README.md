@@ -6,11 +6,11 @@ The AI Balance Check plugin is a Higress WASM plugin that validates user balance
 
 ## 预发自营模型的自动团队准入
 
-两个新版镜像就绪后，在同一变更窗口先启用用量插件的全局配置，再启用余额插件的全局配置。hw-pref 控制台余额插件的 YAML 视图使用 [hw-pref-global.yaml](hw-pref-global.yaml)。这份配置只提供 Claw 的准入客户端。原先全局关闭余额检查的环境使用此文件开启全局插件，旧个人余额地址仅保留在本来就需要旧余额检查的路由规则中。Higress 在全局插件关闭时不会把默认配置传给 Wasm。
+模型路由沿用已有余额规则。个人请求使用原个人余额接口，由 OnePiece 按迁移状态检查对应钱包。指定团队时，插件用原 API Key 调用同一网关域名下已有的 Claw `POST /wj-open/v2/claw/internal/aipc/teams/billing-admission`，核验团队成员资格和余额。请求号与准入返回的团队保存在 Envoy 请求上下文中。主备切换时用原团队重新准入，校验归属后继续执行。
 
-自营模型使用 Higress 实际选中的 `ai-route-*.internal` 路由；历史自定义名称的模型路由也可通过 ai-proxy 写入的 provider 类型识别。新旧模型共用准入，通过原 API Key 查询 Claw。旧客户端省略团队时使用登录账号自己的默认团队。新版付费请求缺团队时返回 `400 invalid_team`。企业 JWT 入口沿用独立鉴权。
+全局余额检查关闭时，网关生成的 `ai-route-<模型>.fallback.internal` 路由可沿用对应主路由的余额规则。插件只在原请求上下文与主路由对应时使用这条规则，并重新查余额或团队准入。显式配置的规则优先。
 
-Open Platform 的异步和非流式同步建单共用业务接口。插件读取请求的 `taskCode`，只对 2534 Banana 和 2535 搜索绑定团队，然后把团队 UUID 转交给 Open Platform。其他任务继续由 Open Platform 处理。查询和插件试用接口沿用业务鉴权，试用状态和消费授权都保留原团队头。旧版显式配置的路由继续执行原策略。
+同批更新余额和用量插件。测试环境的团队用量沿用内网 Open Platform 服务来源，业务 YAML、数据库和部署凭据均无需新增配置。
 
 ## Features
 
