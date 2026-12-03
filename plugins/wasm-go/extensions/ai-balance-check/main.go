@@ -123,7 +123,6 @@ func parseRuleConfig(raw gjson.Result, global BalanceCheckConfig, config *Balanc
 			if err := declareRouteFallback(); err != nil {
 				return fmt.Errorf("declare request-scoped fallback state: %w", err)
 			}
-			endpoint.Path = "/wj-open/v2/claw/internal/aipc/teams/billing-admission"
 			config.routeAdmission = &BalanceCheckConfig{
 				checkClient: config.checkClient, teamEndpoint: endpoint, teamRouteMode: "compat", apiTimeout: config.apiTimeout,
 			}
@@ -314,6 +313,39 @@ func sendErrorResponse(ctx wrapper.HttpContext, config *BalanceCheckConfig, mess
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config BalanceCheckConfig) types.Action {
 	if action := prepareRouteFallback(&config); action != types.ActionContinue {
 		return action
+	}
+	if config.routeAdmission != nil && config.autoAdmission == nil {
+		route, _ := proxywasm.GetProperty([]string{"route_name"})
+		if string(route) == "wujieai-open-platform" || string(route) == "wujieai-open-task-scheduling" {
+			op, err := teambilling.Operation()
+			if err != nil {
+				return teamAdmissionError(http.StatusServiceUnavailable)
+			}
+			switch op {
+			case "read", "task_create", "task_create_sync", "forward":
+				if err := proxywasm.SetProperty([]string{teambilling.OperationProperty}, []byte("business-task")); err != nil {
+					return teamAdmissionError(http.StatusServiceUnavailable)
+				}
+				ctx.DontReadRequestBody()
+				selected, selectorErr := proxywasm.GetHttpRequestHeader(teamUUIDHeader)
+				version, versionErr := proxywasm.GetHttpRequestHeader("X-Wujie-Billing-Version")
+				if (selectorErr != nil && selectorErr != types.ErrorStatusNotFound) || (versionErr != nil && versionErr != types.ErrorStatusNotFound) {
+					return teamAdmissionError(http.StatusServiceUnavailable)
+				}
+				if versionErr == nil || selectorErr == nil {
+					if (versionErr == nil && version != "2") || !canonicalTeamUUID.MatchString(strings.ToLower(selected)) {
+						return teamAdmissionError(http.StatusBadRequest)
+					}
+					// Business creation endpoints authorize the selected team and own the task.
+					return types.ActionContinue
+				}
+				if op == "read" {
+					return types.ActionContinue
+				}
+				ctx.SetContext("legacyModelBalance", true)
+				return legacyBalance(ctx, config)
+			}
+		}
 	}
 	// Only shared Open Platform submission routes need the task body.
 	var op string
@@ -558,9 +590,16 @@ func checkBalance(ctx wrapper.HttpContext, config BalanceCheckConfig, apiKey str
 	// Make async call to balance check API
 	log.Infof("ai-balance-check: checking balance for apiKey")
 
+	headers := [][2]string{{"Authorization", "Bearer " + apiKey}}
+	if config.routeAdmission != nil {
+		operation, _ := proxywasm.GetProperty([]string{teambilling.OperationProperty})
+		if string(operation) == teambilling.PersonalOperation || ctx.GetBoolContext("legacyModelBalance", false) {
+			headers = append(headers, [2]string{"X-Wujie-Balance-Scope", "personal"})
+		}
+	}
 	err = config.checkClient.Get(
 		requestPath,
-		[][2]string{{"Authorization", "Bearer " + apiKey}},
+		headers,
 		func(statusCode int, responseHeaders http.Header, responseBody []byte) {
 			handleBalanceCheckResponse(ctx, config, statusCode, responseBody)
 		},

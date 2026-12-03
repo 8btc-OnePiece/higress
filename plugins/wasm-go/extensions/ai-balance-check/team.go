@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/alibaba/higress/plugins/wasm-go/pkg/teambilling"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	"github.com/higress-group/wasm-go/pkg/wrapper"
@@ -40,13 +42,28 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 		TeamUUID *string `json:"teamUuid,omitempty"`
 	}{TeamUUID: teamUUID})
 	// The wrapper logs headers and bodies at info level. Keep this callout private.
-	_, err := proxywasm.DispatchHttpCall(config.checkClient.ClusterName(), [][2]string{
-		{":method", http.MethodPost},
-		{":authority", endpoint.Hostname()},
-		{":path", endpoint.RequestURI()},
-		{"Authorization", "Bearer " + apiKey},
-		{"Content-Type", "application/json"},
-	}, body, nil, uint32(config.apiTimeout), func(_, bodySize, _ int) {
+	headers := [][2]string{
+		{":method", http.MethodPost}, {":authority", endpoint.Host}, {":path", endpoint.RequestURI()},
+		{"Authorization", "Bearer " + apiKey}, {"Content-Type", "application/json"},
+	}
+	if binding := config.fallback; binding != nil {
+		if teamUUID == nil || binding.RequestID == "" || len(binding.RequestID) > 128 {
+			return teamAdmissionError(http.StatusBadRequest)
+		}
+		headers[0][1] = http.MethodGet
+		headers = append(headers, [2]string{"X-Wujie-Balance-Scope", "team"},
+			[2]string{"X-Wujie-Team-Id", *teamUUID}, [2]string{"X-Wujie-Model-Request-Id", binding.RequestID})
+		// Only plugin-generated callouts can carry this workload credential.
+		// Never copy it from the downstream request or send it to arbitrary rule URLs.
+		switch endpoint.Host {
+		case "pref-gate.wujieai.com", "gate.wujieai.com", "gate.wujiebantu.com":
+			if token := os.Getenv("WUJIE_GATEWAY_BILLING_TOKEN"); token != "" {
+				headers = append(headers, [2]string{"X-Wujie-Gateway-Auth", token})
+			}
+		}
+		body = nil
+	}
+	_, err := proxywasm.DispatchHttpCall(config.checkClient.ClusterName(), headers, body, nil, uint32(config.apiTimeout), func(_, bodySize, _ int) {
 		status := teamAdmissionStatus()
 		if status != http.StatusOK {
 			teamAdmissionError(status)
@@ -61,10 +78,17 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 			TeamID           string `json:"teamId"`
 			TeamUUID         string `json:"teamUuid"`
 			PersonalOwnerUID string `json:"personalOwnerUid"`
+			Receipt          string `json:"receipt"`
 		}
 		if err := json.Unmarshal(body, &result); err != nil {
 			teamAdmissionError(http.StatusServiceUnavailable)
 			return
+		}
+		if config.fallback != nil {
+			if !canonicalTeamUUID.MatchString(result.Receipt) || proxywasm.SetProperty([]string{teambilling.AdmissionReceiptProperty}, []byte(result.Receipt)) != nil {
+				teamAdmissionError(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		if config.teamRouteMode != "" && (!canonicalTeamUUID.MatchString(result.TeamUUID) ||
 			(teamUUID != nil && !strings.EqualFold(*teamUUID, result.TeamUUID))) {

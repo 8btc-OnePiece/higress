@@ -9,6 +9,7 @@ import (
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 )
 
+const AdmissionReceiptProperty = "wasm.wujieModelAdmissionReceipt"
 const OperationProperty = "wasm.wujieTeamBillingOperation"
 const RouteFallbackProperty = "wujieModelRouteBilling"
 const PersonalOperation = "personal"

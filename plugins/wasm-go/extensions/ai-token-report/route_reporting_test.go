@@ -16,7 +16,7 @@ func TestRouteReporting(t *testing.T) {
 	const globalService = `"teamReportService":"global-team.dns",`
 	const routeURL = `"reportApiUrl":"https://billing.test/route/report","reportServiceName":"route-billing",`
 	const routeSource = `"source":{"headerName":"x-app","allowedValues":["desktop"],"fallbackValue":"other"}`
-	const defaultCluster = "outbound|8080||onepiece-open-platform-internal.dns"
+	const defaultCluster = "outbound|443||route-billing.dns"
 	const globalCluster = "outbound|8080||global-team.dns"
 	const personalCluster = "outbound|443||route-billing.dns"
 
@@ -49,6 +49,9 @@ func TestRouteReporting(t *testing.T) {
 						require.NoError(t, h.SetProperty([]string{k}, []byte(v)))
 					}
 				}
+				if tc.teamID != "" && tc.cluster == defaultCluster {
+					require.NoError(t, h.SetProperty([]string{teambilling.AdmissionReceiptProperty}, []byte("dc7e6b06-4119-4372-afbd-e617b1078be7")))
+				}
 				h.CallOnRequestHeaders(id, [][2]string{{":method", "POST"}, {":authority", "model.test"}, {":path", "/v1/chat/completions"},
 					{OriginalAPIKey, "fixture"}, {"request-id", "receipt"}, {"x-app", tc.app}, {"x-global", "global"}}, false)
 				if tc.cluster == "" {
@@ -75,12 +78,19 @@ func TestRouteReporting(t *testing.T) {
 					require.Empty(t, calls)
 					calls, wantTeam, wantPath = queued, 57, "/internal/model/usage/team-report"
 				}
+				if tc.teamID != "" && tc.cluster == defaultCluster {
+					wantPath = "/route/report"
+					wantTeam = 0
+				}
 				require.Len(t, calls, 1)
 				require.Equal(t, tc.cluster, calls[0].Upstream)
 				require.Contains(t, calls[0].Headers, [2]string{":path", wantPath})
 				var report TokenUsageReportRequest
 				require.NoError(t, json.Unmarshal(calls[0].Body, &report))
 				require.Equal(t, wantTeam, report.TeamID)
+				if tc.teamID != "" && tc.cluster == defaultCluster {
+					require.Equal(t, "dc7e6b06-4119-4372-afbd-e617b1078be7", report.AdmissionReceipt)
+				}
 				require.Equal(t, tc.wantSource, report.ProductSource)
 				require.Equal(t, "receipt", report.RequestId)
 				require.EqualValues(t, 7, report.TotalToken)
@@ -107,7 +117,7 @@ func TestRouteReporting(t *testing.T) {
 // The host exposes matched configuration only in Go mode. The HTTP tests above
 // verify the same destinations through a compiled Wasm module.
 func TestRouteDeliveryQueueReuse(t *testing.T) {
-	const cfg = `{"reportApiUrl":"https://global.test/usage","reportTimeout":1200,"_rules_":[
+	const cfg = `{"reportApiUrl":"https://local.test/report","reportTimeout":1200,"_rules_":[
 		{"_match_route_":["ai-route-share.internal"],"reportApiUrl":"https://local.test/report"},
 		{"_match_route_":["ai-route-timeout.internal"],"reportApiUrl":"https://local.test/report","reportTimeout":2800}
 	]}`
@@ -130,4 +140,37 @@ func TestRouteDeliveryQueueReuse(t *testing.T) {
 	require.NotSame(t, global, local)
 	require.EqualValues(t, 2800, local.timeout)
 	require.Equal(t, global.cluster.ClusterName(), local.cluster.ClusterName())
+}
+
+func TestCrossRoutePendingLimit(t *testing.T) {
+	const cfg = `{"_rules_":[
+  {"_match_route_":["a","c"],"reportApiUrl":"https://billing.test/usage"},
+  {"_match_route_":["b"],"reportApiUrl":"https://billing.test/other","reportTimeout":2400},
+  {"_match_route_":["d"],"reportApiUrl":"https://billing.test/usage"}
+ ]}`
+	h, status := test.NewTestHost([]byte(cfg))
+	defer h.Reset()
+	require.Equal(t, types.OnPluginStartStatusOK, status)
+	queue := func(route string) *teamDelivery {
+		t.Helper()
+		require.NoError(t, h.SetRouteName(route))
+		raw, err := h.GetMatchConfig()
+		require.NoError(t, err)
+		return raw.(*TokenUsageReportConfig).automaticDelivery
+	}
+	a, b := queue("a"), queue("b")
+	require.Same(t, a, queue("d"))
+	require.NotSame(t, a, b)
+	for i := 0; i < maxPendingTeamReports/2; i++ {
+		require.NotNil(t, a.reserve("a"))
+		require.NotNil(t, b.reserve("b"))
+	}
+	require.Nil(t, a.reserve("overflow"))
+	require.Nil(t, b.reserve("overflow"))
+	for event := range a.buffer.pending {
+		delete(a.buffer.pending, event)
+		break
+	}
+	require.NotNil(t, b.reserve("after-release"))
+	require.Nil(t, a.reserve("overflow"))
 }

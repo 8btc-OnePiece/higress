@@ -71,6 +71,7 @@ type TokenUsageReportRequest struct {
 	TokenUsage    string `json:"tokenUsage"`
 	// Wujie business task id (OPE-8474), plain numeric string read from wujie_task_id header.
 	// omitempty: header absent/empty -> field not sent (Onepiece falls back to requestId dedup).
+	AdmissionReceipt string `json:"admissionReceipt,omitempty"`
 	TaskId           string `json:"taskId,omitempty"`
 	TeamID           int64  `json:"teamId,omitempty"`
 	PersonalOwnerUID int64  `json:"personalOwnerUid,omitempty"`
@@ -79,6 +80,8 @@ type TokenUsageReportRequest struct {
 // TokenUsageReportConfig holds the configuration for token usage reporting
 type TokenUsageReportConfig struct {
 	automaticDelivery     *teamDelivery
+	reportDestination     *wrapper.FQDNCluster
+	reportPath            string
 	inferMissingOperation bool
 	delivery              *teamDelivery
 	reportClient          wrapper.HttpClient
@@ -97,6 +100,7 @@ func main() {}
 func init() {
 	wrapper.SetCtx(
 		"ai-token-report",
+		wrapper.PrePluginStartOrReload[TokenUsageReportConfig](prepareTeamDelivery),
 		wrapper.ParseOverrideConfig(parseGlobalConfig, parseRuleConfig),
 		wrapper.ProcessRequestHeaders(onHttpRequestHeaders),
 		wrapper.ProcessStreamDone(onStreamDone),
@@ -108,6 +112,7 @@ func init() {
 }
 
 func parseGlobalConfig(raw gjson.Result, config *TokenUsageReportConfig) error {
+	parsingDelivery.registerTick()
 	if err := parseConfig(raw, config, false); err != nil {
 		return err
 	}
@@ -119,6 +124,7 @@ func parseGlobalConfig(raw gjson.Result, config *TokenUsageReportConfig) error {
 }
 
 func parseRuleConfig(raw gjson.Result, global TokenUsageReportConfig, config *TokenUsageReportConfig) error {
+	parsingDelivery.registerTick()
 	if err := parseConfig(raw, config, global.automaticDelivery != nil); err != nil {
 		return err
 	}
@@ -134,27 +140,24 @@ func parseRuleConfig(raw gjson.Result, global TokenUsageReportConfig, config *To
 func (config *TokenUsageReportConfig) configureAutomaticDelivery(inherited *teamDelivery, raw gjson.Result) {
 	cluster := config.teamReportCluster
 	timeout := uint32(config.reportTimeout)
-	if inherited != nil {
-		if cluster == nil {
-			cluster = inherited.cluster
-		}
-		if !raw.Get("reportTimeout").Exists() {
-			timeout = inherited.timeout
-		}
-		if *cluster == *inherited.cluster && timeout == inherited.timeout {
-			config.automaticDelivery = inherited
-			return
-		}
+	path := "/internal/model/usage/team-report"
+	receipt := false
+	if inherited != nil && !raw.Get("reportTimeout").Exists() {
+		timeout = inherited.timeout
 	}
 	if cluster == nil {
-		if config.reportApiUrl == "" {
+		switch {
+		case inherited != nil && !inherited.receipt:
+			cluster = inherited.cluster
+		case config.reportDestination != nil:
+			cluster, path, receipt = config.reportDestination, config.reportPath, true
+		case inherited != nil:
+			cluster, path, receipt = inherited.cluster, inherited.path, inherited.receipt
+		default:
 			return
 		}
-		cluster = &wrapper.FQDNCluster{FQDN: "onepiece-open-platform-internal.dns", Port: 8080}
 	}
-	queue := &teamDelivery{cluster: cluster, timeout: timeout, pending: make(map[*teamEvent]struct{})}
-	wrapper.RegisterTickFunc(0, queue.flush)
-	config.automaticDelivery = queue
+	config.automaticDelivery = parsingDelivery.destination(cluster, timeout, path, receipt)
 }
 
 func parseConfig(json gjson.Result, config *TokenUsageReportConfig, hasInheritedDelivery bool) error {
@@ -242,6 +245,8 @@ func parseConfig(json gjson.Result, config *TokenUsageReportConfig, hasInherited
 		}
 	}
 
+	config.reportDestination = &wrapper.FQDNCluster{FQDN: config.reportServiceName + ".dns", Port: port, Host: parsedUrl.Host}
+	config.reportPath = parsedUrl.RequestURI()
 	// Create HTTP client using DnsCluster
 	config.reportClient = wrapper.NewClusterClient(wrapper.DnsCluster{
 		ServiceName: config.reportServiceName,
@@ -316,6 +321,12 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	}
 	if operation == "configured" || operation == teambilling.PersonalOperation {
 		operation = ""
+	}
+	if operation == "" && !config.requireTeamID && !config.inferMissingOperation && getProviderType() == "" {
+		route, _ := proxywasm.GetProperty([]string{"route_name"})
+		if !teambilling.IsManagedRoute(string(route)) {
+			operation = "external"
+		}
 	}
 	if operation == "external" {
 		operation = ""
@@ -439,6 +450,13 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 			return rejectTeamUsage(http.StatusServiceUnavailable)
 		}
 		if config.delivery != nil {
+			if config.delivery.receipt {
+				receipt, err := proxywasm.GetProperty([]string{teambilling.AdmissionReceiptProperty})
+				if err != nil || len(receipt) != 36 {
+					return rejectTeamUsage(http.StatusServiceUnavailable)
+				}
+				ctx.SetContext("modelAdmissionReceipt", string(receipt))
+			}
 			event := config.delivery.reserve(identity.requestID)
 			if event == nil {
 				return rejectTeamUsage(http.StatusServiceUnavailable)
@@ -888,6 +906,11 @@ func reportTokenUsage(config TokenUsageReportConfig, ctx wrapper.HttpContext, mo
 		PersonalOwnerUID: personalOwnerUID,
 	}
 
+	if receipt := ctx.GetStringContext("modelAdmissionReceipt", ""); receipt != "" {
+		reportReq.AdmissionReceipt = receipt
+		reportReq.TeamID = 0
+	}
+
 	// Marshal request body
 	jsonData, err := json.Marshal(reportReq)
 	if err != nil {
@@ -939,7 +962,7 @@ func reportTokenUsage(config TokenUsageReportConfig, ctx wrapper.HttpContext, mo
 
 func onStreamDone(ctx wrapper.HttpContext, config TokenUsageReportConfig) {
 	if event, ok := ctx.GetContext("teamDeliveryEvent").(*teamEvent); ok && event.body == nil {
-		delete(config.forStream(ctx).delivery.pending, event)
+		delete(config.forStream(ctx).delivery.buffer.pending, event)
 	}
 }
 

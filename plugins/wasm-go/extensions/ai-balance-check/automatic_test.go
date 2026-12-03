@@ -219,7 +219,7 @@ func TestExplicitUnavailablePrecedesFreeQuery(t *testing.T) {
 func TestRouteAdmissionWithoutGlobalConfig(t *testing.T) {
 	const chat = "ai-route-deepseek-v4-flash.internal"
 	const personal = "/wj-open/v2/account/aipc/credit/status"
-	const admission = "/wj-open/v2/claw/internal/aipc/teams/billing-admission"
+	const admission = personal
 	const selected = "9943d4d9-d20b-49db-809d-88586f950fc7"
 	const config = `{"_rules_":[{"_match_route_":["ai-route-deepseek-v4-flash.internal","business"],"serviceName":"wujieai-pref","apiUrl":"https://pref-gate.wujieai.com/wj-open/v2/account/aipc/credit/status","apiTimeout":3000}]}`
 	test.RunTest(t, func(t *testing.T) {
@@ -240,7 +240,7 @@ func TestRouteAdmissionWithoutGlobalConfig(t *testing.T) {
 				defer h.Reset()
 				require.Equal(t, types.OnPluginStartStatusOK, status)
 				require.NoError(t, h.SetRouteName(tc.route))
-				headers := [][2]string{{":authority", "model.test"}, {":method", "POST"}, {":path", "/v1/chat/completions"}, {OriginalAPIKey, "fixture"}}
+				headers := [][2]string{{":authority", "model.test"}, {":method", "POST"}, {":path", "/v1/chat/completions"}, {OriginalAPIKey, "fixture"}, {"request-id", "test-request"}}
 				if tc.version != "" {
 					headers = append(headers, [2]string{"X-Wujie-Billing-Version", tc.version})
 				}
@@ -259,11 +259,13 @@ func TestRouteAdmissionWithoutGlobalConfig(t *testing.T) {
 				require.Len(t, calls, 1)
 				require.Equal(t, "outbound|443||wujieai-pref.dns", calls[0].Upstream)
 				require.Contains(t, calls[0].Headers, [2]string{":path", tc.path})
-				if tc.path == admission {
-					require.Contains(t, calls[0].Headers, [2]string{":method", "POST"})
+				if tc.operation == "usage" {
+					require.Contains(t, calls[0].Headers, [2]string{":method", "GET"})
 					require.Contains(t, calls[0].Headers, [2]string{":authority", "pref-gate.wujieai.com"})
-					require.JSONEq(t, `{"teamUuid":"`+selected+`"}`, string(calls[0].Body))
-					h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"teamId":"57","teamUuid":"`+selected+`"}`))
+					require.Contains(t, calls[0].Headers, [2]string{"X-Wujie-Team-Id", selected})
+					require.Contains(t, calls[0].Headers, [2]string{"X-Wujie-Model-Request-Id", "test-request"})
+					require.Empty(t, calls[0].Body)
+					h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"receipt":"dc7e6b06-4119-4372-afbd-e617b1078be7","teamId":"57","teamUuid":"`+selected+`"}`))
 					require.Nil(t, h.GetLocalResponse())
 					id, err := proxywasm.GetProperty([]string{teamIDProperty})
 					require.NoError(t, err)

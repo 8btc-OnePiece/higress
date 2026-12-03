@@ -23,12 +23,12 @@ func TestRouteAdmissionPreservesRewrittenRoute(t *testing.T) {
 				require.NoError(t, h.SetRouteName("ai-route-azure-embeddings.internal"))
 				require.NoError(t, h.SetProperty([]string{"wasm.providerType"}, []byte("openai")))
 				require.NoError(t, h.SetProperty([]string{"clear_route_cache"}, []byte("on")))
-				h.CallOnHttpRequestHeaders([][2]string{{":method", "POST"}, {":path", "/openai/v1/embeddings"}, {":authority", "azure.test"}, {OriginalAPIKey, "fixture"}, {"X-Wujie-Billing-Version", "2"}, {teamUUIDHeader, fallbackTestTeam}})
+				h.CallOnHttpRequestHeaders([][2]string{{":method", "POST"}, {":path", "/openai/v1/embeddings"}, {"request-id", "azure-id"}, {":authority", "azure.test"}, {OriginalAPIKey, "fixture"}, {"X-Wujie-Billing-Version", "2"}, {teamUUIDHeader, fallbackTestTeam}})
 				require.Nil(t, h.GetLocalResponse())
 				require.Len(t, h.GetHttpCalloutAttributes(), 1)
 				if stage == "callback" {
 					require.NoError(t, h.SetProperty([]string{"clear_route_cache"}, []byte("on")))
-					h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"teamId":"57","teamUuid":"`+fallbackTestTeam+`"}`))
+					h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"receipt":"dc7e6b06-4119-4372-afbd-e617b1078be7","teamId":"57","teamUuid":"`+fallbackTestTeam+`"}`))
 					require.Nil(t, h.GetLocalResponse())
 				}
 				value, err := h.GetProperty([]string{"clear_route_cache"})
@@ -107,7 +107,7 @@ func TestModelFallbackAcrossHttpContexts(t *testing.T) {
 						src.CallOnHttpCall([][2]string{{":status", "403"}}, nil)
 						require.NotNil(t, src.GetLocalResponse())
 					} else if tc.sourceTeam != "" {
-						src.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"teamId":"57","teamUuid":"`+tc.sourceTeam+`"}`))
+						src.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"receipt":"dc7e6b06-4119-4372-afbd-e617b1078be7","teamId":"57","teamUuid":"`+tc.sourceTeam+`"}`))
 						require.Nil(t, src.GetLocalResponse())
 						for _, field := range src.GetRequestHeaders() {
 							require.False(t, strings.EqualFold(teamUUIDHeader, field[0]))
@@ -165,15 +165,16 @@ func TestModelFallbackAcrossHttpContexts(t *testing.T) {
 					require.EqualValues(t, 402, h.GetLocalResponse().StatusCode)
 				} else {
 					require.Equal(t, "usage", string(op))
-					require.JSONEq(t, `{"teamUuid":"`+tc.sourceTeam+`"}`, string(calls[0].Body))
-					require.Contains(t, calls[0].Headers, [2]string{":path", "/wj-open/v2/claw/internal/aipc/teams/billing-admission"})
+					require.Contains(t, calls[0].Headers, [2]string{"X-Wujie-Team-Id", tc.sourceTeam})
+					require.Contains(t, calls[0].Headers, [2]string{"X-Wujie-Model-Request-Id", "req-1"})
+					require.Contains(t, calls[0].Headers, [2]string{":path", "/wj-open/v2/account/aipc/credit/status"})
 					if tc.name == "standby admission changed ledger" {
-						h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"teamId":"98","teamUuid":"`+tc.sourceTeam+`"}`))
+						h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"receipt":"dc7e6b06-4119-4372-afbd-e617b1078be7","teamId":"98","teamUuid":"`+tc.sourceTeam+`"}`))
 						require.NotNil(t, h.GetLocalResponse())
 						require.EqualValues(t, 503, h.GetLocalResponse().StatusCode)
 						return
 					}
-					h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"teamId":"57","teamUuid":"`+tc.sourceTeam+`"}`))
+					h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"receipt":"dc7e6b06-4119-4372-afbd-e617b1078be7","teamId":"57","teamUuid":"`+tc.sourceTeam+`"}`))
 					require.Nil(t, h.GetLocalResponse())
 					id, err := h.GetProperty([]string{teamIDProperty})
 					require.NoError(t, err)
