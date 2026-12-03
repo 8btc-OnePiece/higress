@@ -1,6 +1,7 @@
 """Run with python3 native_fallback.py /path/to/higress-envoy /path/to/ai-balance-check.wasm."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from urllib.request import Request, urlopen
 TEAM = "9943d4d9-d20b-49db-809d-88586f950fc7"
 MODEL = "/v1/chat/completions"
 PERSONAL = "/wj-open/v2/account/aipc/credit/status"
-ADMIT = "/wj-open/v2/claw/internal/aipc/teams/billing-admission"
+ADMIT = "/internal/model/usage/team-report"
 
 
 class Backend(BaseHTTPRequestHandler):
@@ -23,8 +24,8 @@ class Backend(BaseHTTPRequestHandler):
         status, result = 200, b"{}"
         if self.path == PERSONAL:
             result = b"true"
-        elif self.path == ADMIT:
-            result = json.dumps({"teamId": "57", "teamUuid": TEAM}).encode()
+        elif self.command == "GET" and self.path == ADMIT:
+            result = json.dumps({"receipt": "dc7e6b06-4119-4372-afbd-e617b1078be7", "teamId": "57", "teamUuid": TEAM}).encode()
         elif self.path == MODEL:
             status = 200 if self.headers.get("x-higress-fallback-from") else 503
         else:
@@ -52,11 +53,13 @@ def check_call(port, server, headers, team):
     events = list(server.events)
     assert [e[1] for e in events] == [check, MODEL, check, MODEL], events
     for method, _, fields, body in events[::2]:
-        assert fields["Authorization"] == "Bearer fixture"
         if team:
-            assert method == "POST" and json.loads(body) == {"teamUuid": TEAM}
+            assert method == "GET" and not body
+            assert fields["gate-api-key"] == "fixture"
+            assert fields["X-Wujie-Team-Id"] == TEAM
+            assert fields["X-Wujie-Model-Request-Id"] == "native-fallback"
         else:
-            assert method == "GET"
+            assert method == "GET" and fields["Authorization"] == "Bearer fixture"
     for _, _, fields, body in events[1::2]:
         assert not fields.get("X-Wujie-Team-Id")
         assert body == message
@@ -71,7 +74,14 @@ def run(envoy, wasm):
         template = Path(__file__).with_suffix(".yaml").read_text()
         config.write_text(template.replace("__PORT__", str(server.server_port)).replace("__WASM__", json.dumps(str(Path(wasm).resolve()))))
         admin = Path(directory, "admin")
-        proc = subprocess.Popen([envoy, "-c", str(config), "--concurrency", "1", "--disable-hot-restart", "--admin-address-path", str(admin)])
+        command = [envoy]
+        if envoy == "--container":
+            # Linux CI runs the same Envoy distribution as hw-pref.
+            wasm_file = str(Path(wasm).resolve())
+            command = ["docker", "run", "--rm", "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}",
+                       "-v", f"{directory}:{directory}", "-v", f"{wasm_file}:{wasm_file}:ro",
+                       "--entrypoint", "/usr/local/bin/envoy", "higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/gateway:2.2.0"]
+        proc = subprocess.Popen([*command, "-c", str(config), "--concurrency", "1", "--disable-hot-restart", "--admin-address-path", str(admin)])
         try:
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:

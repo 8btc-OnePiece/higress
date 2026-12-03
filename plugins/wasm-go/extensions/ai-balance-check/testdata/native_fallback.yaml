@@ -77,3 +77,9 @@ static_resources:
     load_assignment:
       cluster_name: "outbound|443||billing.dns"
       endpoints: [{lb_endpoints: [{endpoint: {address: {socket_address: {address: 127.0.0.1, port_value: __PORT__}}}}]}]
+  - name: "outbound|8080||onepiece-open-platform-internal.dns"
+    connect_timeout: 2s
+    type: STATIC
+    load_assignment:
+      cluster_name: "outbound|8080||onepiece-open-platform-internal.dns"
+      endpoints: [{lb_endpoints: [{endpoint: {address: {socket_address: {address: 127.0.0.1, port_value: __PORT__}}}}]}]

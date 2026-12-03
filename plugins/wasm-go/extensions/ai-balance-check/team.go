@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -46,24 +45,23 @@ func checkTeamAdmission(ctx wrapper.HttpContext, config BalanceCheckConfig, team
 		{":method", http.MethodPost}, {":authority", endpoint.Host}, {":path", endpoint.RequestURI()},
 		{"Authorization", "Bearer " + apiKey}, {"Content-Type", "application/json"},
 	}
+	cluster := config.checkClient.ClusterName()
 	if binding := config.fallback; binding != nil {
 		if teamUUID == nil || binding.RequestID == "" || len(binding.RequestID) > 128 {
 			return teamAdmissionError(http.StatusBadRequest)
 		}
-		headers[0][1] = http.MethodGet
-		headers = append(headers, [2]string{"X-Wujie-Balance-Scope", "team"},
-			[2]string{"X-Wujie-Team-Id", *teamUUID}, [2]string{"X-Wujie-Model-Request-Id", binding.RequestID})
-		// Only plugin-generated callouts can carry this workload credential.
-		// Never copy it from the downstream request or send it to arbitrary rule URLs.
-		switch endpoint.Host {
-		case "pref-gate.wujieai.com", "gate.wujieai.com", "gate.wujiebantu.com":
-			if token := os.Getenv("WUJIE_GATEWAY_BILLING_TOKEN"); token != "" {
-				headers = append(headers, [2]string{"X-Wujie-Gateway-Auth", token})
-			}
+		internal := wrapper.FQDNCluster{FQDN: teambilling.InternalTeamService, Port: 8080}
+		cluster = internal.ClusterName()
+		headers = [][2]string{
+			{":method", http.MethodGet}, {":authority", internal.HostName()}, {":path", teambilling.InternalTeamPath},
+			{"gate-api-key", apiKey}, {"X-Wujie-Team-Id", *teamUUID}, {"X-Wujie-Model-Request-Id", binding.RequestID},
+		}
+		if err := proxywasm.SetProperty([]string{teambilling.AdmissionRequestIDProperty}, []byte(binding.RequestID)); err != nil {
+			return teamAdmissionError(http.StatusServiceUnavailable)
 		}
 		body = nil
 	}
-	_, err := proxywasm.DispatchHttpCall(config.checkClient.ClusterName(), headers, body, nil, uint32(config.apiTimeout), func(_, bodySize, _ int) {
+	_, err := proxywasm.DispatchHttpCall(cluster, headers, body, nil, uint32(config.apiTimeout), func(_, bodySize, _ int) {
 		status := teamAdmissionStatus()
 		if status != http.StatusOK {
 			teamAdmissionError(status)

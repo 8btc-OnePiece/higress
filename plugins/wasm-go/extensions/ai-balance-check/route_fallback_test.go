@@ -167,7 +167,7 @@ func TestModelFallbackAcrossHttpContexts(t *testing.T) {
 					require.Equal(t, "usage", string(op))
 					require.Contains(t, calls[0].Headers, [2]string{"X-Wujie-Team-Id", tc.sourceTeam})
 					require.Contains(t, calls[0].Headers, [2]string{"X-Wujie-Model-Request-Id", "req-1"})
-					require.Contains(t, calls[0].Headers, [2]string{":path", "/wj-open/v2/account/aipc/credit/status"})
+					require.Contains(t, calls[0].Headers, [2]string{":path", teambilling.InternalTeamPath})
 					if tc.name == "standby admission changed ledger" {
 						h.CallOnHttpCall([][2]string{{":status", "200"}}, []byte(`{"receipt":"dc7e6b06-4119-4372-afbd-e617b1078be7","teamId":"98","teamUuid":"`+tc.sourceTeam+`"}`))
 						require.NotNil(t, h.GetLocalResponse())

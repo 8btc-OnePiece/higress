@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"regexp"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 	"github.com/higress-group/wasm-go/pkg/log"
@@ -12,6 +13,8 @@ import (
 // Reserve before upstream execution. A slow receiver applies backpressure to new
 // paid requests rather than evicting events that already represent consumption.
 const maxPendingTeamReports = 1024
+
+var validAdmissionReceipt = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`).MatchString
 
 // Configuration parsing runs synchronously in one Wasm VM. Streams keep the
 // destination they reserved even when the root context reloads its rules.

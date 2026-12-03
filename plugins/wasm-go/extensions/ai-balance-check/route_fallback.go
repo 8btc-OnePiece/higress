@@ -62,18 +62,8 @@ func prepareRouteFallback(config *BalanceCheckConfig) types.Action {
 	}
 	key, _ := proxywasm.GetHttpRequestHeader(OriginalAPIKey)
 	suppliedID, _ := proxywasm.GetHttpRequestHeader("request-id")
-	id := suppliedID
-	if id == "" {
-		cachedID, _ := proxywasm.GetProperty([]string{"wasm.requestId"})
-		id = string(cachedID)
-	}
-	if id == "" {
-		envoyID, _ := proxywasm.GetProperty([]string{"x_request_id"})
-		id = string(envoyID)
-	}
-	if id == "" {
-		id, _ = proxywasm.GetHttpRequestHeader("x-request-id")
-	}
+	suppliedID = teambilling.NormalizeRequestID(suppliedID)
+	id := teambilling.RequestID()
 	digest := sha256.Sum256([]byte(key))
 	binding := routeFallback{Route: string(route), KeyHash: hex.EncodeToString(digest[:]), RequestID: id, Personal: vErr != nil && tErr != nil}
 	if len(state) != 0 {

@@ -24,8 +24,10 @@ func TestRouteReporting(t *testing.T) {
 		for _, tc := range []struct {
 			name, global, rule, operation, teamID, cluster, app, wantSource string
 		}{
+			{"old global admission and route only", "", routeURL, "usage", "57", "outbound|8080||onepiece-open-platform-internal.dns", "desktop", "desktop"},
 			{"route only", "", routeURL, "usage", "57", defaultCluster, "desktop", "desktop"},
 			{"global URL and route source", globalURL, routeURL, "usage", "57", defaultCluster, "desktop", "desktop"},
+			{"new receipt with explicit private service", globalService, routeURL, "usage", "57", globalCluster, "desktop", "desktop"},
 			{"inherited explicit team service", globalService, routeURL, "usage", "57", globalCluster, "desktop", "desktop"},
 			{"route only with explicit team service", "", routeURL + `"teamReportService":"route-team.dns",`, "usage", "57", "outbound|8080||route-team.dns", "desktop", "desktop"},
 			{"route team service overrides global", globalService, routeURL + `"teamReportService":"route-team.dns",`, "usage", "57", "outbound|8080||route-team.dns", "desktop", "desktop"},
@@ -49,11 +51,11 @@ func TestRouteReporting(t *testing.T) {
 						require.NoError(t, h.SetProperty([]string{k}, []byte(v)))
 					}
 				}
-				if tc.teamID != "" && tc.cluster == defaultCluster {
+				if tc.teamID != "" && (tc.cluster == defaultCluster || tc.name == "new receipt with explicit private service") {
 					require.NoError(t, h.SetProperty([]string{teambilling.AdmissionReceiptProperty}, []byte("dc7e6b06-4119-4372-afbd-e617b1078be7")))
 				}
 				h.CallOnRequestHeaders(id, [][2]string{{":method", "POST"}, {":authority", "model.test"}, {":path", "/v1/chat/completions"},
-					{OriginalAPIKey, "fixture"}, {"request-id", "receipt"}, {"x-app", tc.app}, {"x-global", "global"}}, false)
+					{OriginalAPIKey, "fixture"}, {"request-id", " - "}, {"x-request-id", "receipt"}, {"x-app", tc.app}, {"x-global", "global"}}, false)
 				if tc.cluster == "" {
 					require.NotNil(t, h.GetSentLocalResponse(id))
 					require.EqualValues(t, 503, h.GetSentLocalResponse(id).StatusCode)
@@ -78,8 +80,11 @@ func TestRouteReporting(t *testing.T) {
 					require.Empty(t, calls)
 					calls, wantTeam, wantPath = queued, 57, "/internal/model/usage/team-report"
 				}
-				if tc.teamID != "" && tc.cluster == defaultCluster {
+				if tc.teamID != "" && (tc.cluster == defaultCluster || tc.name == "new receipt with explicit private service") {
 					wantPath = "/route/report"
+					if tc.name == "new receipt with explicit private service" {
+						wantPath = "/model/usage/report"
+					}
 					wantTeam = 0
 				}
 				require.Len(t, calls, 1)
@@ -88,7 +93,7 @@ func TestRouteReporting(t *testing.T) {
 				var report TokenUsageReportRequest
 				require.NoError(t, json.Unmarshal(calls[0].Body, &report))
 				require.Equal(t, wantTeam, report.TeamID)
-				if tc.teamID != "" && tc.cluster == defaultCluster {
+				if tc.teamID != "" && (tc.cluster == defaultCluster || tc.name == "new receipt with explicit private service") {
 					require.Equal(t, "dc7e6b06-4119-4372-afbd-e617b1078be7", report.AdmissionReceipt)
 				}
 				require.Equal(t, tc.wantSource, report.ProductSource)

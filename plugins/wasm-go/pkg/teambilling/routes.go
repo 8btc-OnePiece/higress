@@ -9,6 +9,9 @@ import (
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 )
 
+const InternalTeamService = "onepiece-open-platform-internal.dns"
+const InternalTeamPath = "/internal/model/usage/team-report"
+const AdmissionRequestIDProperty = "wasm.wujieModelAdmissionRequestId"
 const AdmissionReceiptProperty = "wasm.wujieModelAdmissionReceipt"
 const OperationProperty = "wasm.wujieTeamBillingOperation"
 const RouteFallbackProperty = "wujieModelRouteBilling"

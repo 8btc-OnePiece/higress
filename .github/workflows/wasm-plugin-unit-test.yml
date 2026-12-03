@@ -135,6 +135,13 @@ jobs:
         echo "✅ WASM build successful for ${{ matrix.plugin }}"
 
         
+    - name: Verify native Envoy primary and standby admission
+      if: matrix.plugin == 'ai-balance-check'
+      working-directory: plugins/wasm-go/extensions/ai-balance-check
+      run: |
+        docker pull higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/gateway:2.2.0
+        python3 testdata/native_fallback.py --container main.wasm
+
     - name: Set WASM_PATH environment variable
       run: |
         echo "WASM_PATH=$(pwd)/plugins/wasm-go/extensions/${{ matrix.plugin }}/main.wasm" >> $GITHUB_ENV

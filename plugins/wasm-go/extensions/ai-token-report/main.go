@@ -79,6 +79,7 @@ type TokenUsageReportRequest struct {
 
 // TokenUsageReportConfig holds the configuration for token usage reporting
 type TokenUsageReportConfig struct {
+	deliveryBuffer        *deliveryBuffer
 	automaticDelivery     *teamDelivery
 	reportDestination     *wrapper.FQDNCluster
 	reportPath            string
@@ -161,6 +162,7 @@ func (config *TokenUsageReportConfig) configureAutomaticDelivery(inherited *team
 }
 
 func parseConfig(json gjson.Result, config *TokenUsageReportConfig, hasInheritedDelivery bool) error {
+	config.deliveryBuffer = parsingDelivery
 	if previous := json.Get("teamUnlistedPathConfig"); previous.Exists() {
 		if !previous.IsObject() || previous.Get("teamUnlistedPathConfig").Exists() {
 			return fmt.Errorf("teamUnlistedPathConfig must be a flat original policy")
@@ -446,17 +448,40 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 			ctx.SetContext("billingPersonalOwnerUid", uid)
 		}
 		identity := readUsageIdentity()
-		if identity.userKey == "" || identity.requestID == "" {
+		if identity.userKey == "" {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
 		}
+		boundID, modeErr := proxywasm.GetProperty([]string{teambilling.AdmissionRequestIDProperty})
+		if modeErr == nil {
+			identity.requestID = string(boundID)
+		}
+		if (modeErr != nil && modeErr != types.ErrorStatusNotFound) || identity.requestID == "" {
+			return rejectTeamUsage(http.StatusServiceUnavailable)
+		}
+		receipt, receiptErr := proxywasm.GetProperty([]string{teambilling.AdmissionReceiptProperty})
+		if receiptErr != nil && receiptErr != types.ErrorStatusNotFound {
+			return rejectTeamUsage(http.StatusServiceUnavailable)
+		}
+		hasReceipt := receiptErr == nil
+		if (modeErr == nil || hasReceipt) && !validAdmissionReceipt(string(receipt)) {
+			return rejectTeamUsage(http.StatusServiceUnavailable)
+		}
+		if hasReceipt {
+			ctx.SetContext("modelAdmissionReceipt", string(receipt))
+		}
+		if hasReceipt && config.delivery == nil {
+			config.delivery = config.deliveryBuffer.destination(config.teamReportCluster, uint32(config.reportTimeout), "/model/usage/report", true)
+		}
 		if config.delivery != nil {
-			if config.delivery.receipt {
-				receipt, err := proxywasm.GetProperty([]string{teambilling.AdmissionReceiptProperty})
-				if err != nil || len(receipt) != 36 {
-					return rejectTeamUsage(http.StatusServiceUnavailable)
-				}
-				ctx.SetContext("modelAdmissionReceipt", string(receipt))
+			queue := config.delivery
+			if queue.receipt && !hasReceipt {
+				internal := &wrapper.FQDNCluster{FQDN: teambilling.InternalTeamService, Port: 8080}
+				config.delivery = queue.buffer.destination(internal, queue.timeout, teambilling.InternalTeamPath, false)
+			} else if !queue.receipt && hasReceipt {
+				// An explicitly configured private receiver accepts the same verified report DTO.
+				config.delivery = queue.buffer.destination(queue.cluster, queue.timeout, "/model/usage/report", true)
 			}
+			ctx.SetContext("streamReportConfig", &config)
 			event := config.delivery.reserve(identity.requestID)
 			if event == nil {
 				return rejectTeamUsage(http.StatusServiceUnavailable)
@@ -590,41 +615,7 @@ type usageIdentity struct {
 func readUsageIdentity() usageIdentity {
 	key, _ := proxywasm.GetHttpRequestHeader(OriginalAPIKey)
 	taskID, _ := proxywasm.GetHttpRequestHeader(WujieTaskID)
-	return usageIdentity{userKey: key, requestID: getRequestID(), taskID: taskID}
-}
-
-func getRequestID() string {
-	if value, err := proxywasm.GetHttpRequestHeader("request-id"); err == nil {
-		if requestID := normalizeRequestID(value); requestID != "" {
-			return requestID
-		}
-	}
-
-	if value, err := proxywasm.GetProperty([]string{"wasm.requestId"}); err == nil {
-		if requestID := normalizeRequestID(string(value)); requestID != "" {
-			return requestID
-		}
-	}
-
-	if value, err := proxywasm.GetProperty([]string{"x_request_id"}); err == nil {
-		if requestID := normalizeRequestID(string(value)); requestID != "" {
-			return requestID
-		}
-	}
-
-	if value, err := proxywasm.GetHttpRequestHeader("x-request-id"); err == nil {
-		return normalizeRequestID(value)
-	}
-
-	return ""
-}
-
-func normalizeRequestID(value string) string {
-	requestID := strings.TrimSpace(value)
-	if requestID == "" || requestID == "-" {
-		return ""
-	}
-	return requestID
+	return usageIdentity{userKey: key, requestID: teambilling.RequestID(), taskID: taskID}
 }
 
 func onHttpStreamingBody(ctx wrapper.HttpContext, config TokenUsageReportConfig, data []byte, endOfStream bool) []byte {

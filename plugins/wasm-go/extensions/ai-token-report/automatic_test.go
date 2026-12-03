@@ -187,12 +187,16 @@ func TestReportingWithoutTeamService(t *testing.T) {
 					require.NoError(t, h.SetProperty([]string{teambilling.OperationProperty}, []byte(tc.operation)))
 				}
 				if tc.teamID != "" {
+					require.NoError(t, h.SetProperty([]string{teambilling.AdmissionRequestIDProperty}, []byte("receipt-1")))
 					if tc.name != "missing service receipt" {
 						require.NoError(t, h.SetProperty([]string{teambilling.AdmissionReceiptProperty}, []byte("dc7e6b06-4119-4372-afbd-e617b1078be7")))
 					}
 					require.NoError(t, h.SetProperty([]string{"wasm.teamId"}, []byte(tc.teamID)))
 				}
 				headers := [][2]string{{":authority", "model.test"}, {":method", "POST"}, {":path", "/v1/chat/completions"}, {OriginalAPIKey, "fixture"}, {"request-id", "receipt-1"}}
+				if tc.name == "admitted team" {
+					headers[4][1] = "rewritten-by-later-filter"
+				}
 				if tc.redirected {
 					require.NoError(t, h.SetProperty([]string{teambilling.RouteFallbackProperty}, []byte("request-owned state")))
 					require.NoError(t, h.SetRouteName("ai-route-deepseek-v4-flash-fallback.internal"))
