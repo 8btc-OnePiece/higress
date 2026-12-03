@@ -78,6 +78,8 @@ type TokenUsageReportRequest struct {
 
 // TokenUsageReportConfig holds the configuration for token usage reporting
 type TokenUsageReportConfig struct {
+	inheritedStandby      bool
+	standbyGuardOnly      bool
 	automaticDelivery     *teamDelivery
 	inferMissingOperation bool
 	delivery              *teamDelivery
@@ -95,17 +97,7 @@ type TokenUsageReportConfig struct {
 func main() {}
 
 func init() {
-	wrapper.SetCtx(
-		"ai-token-report",
-		wrapper.PrePluginStartOrReload[TokenUsageReportConfig](prepareTeamDelivery),
-		wrapper.ParseOverrideConfig(parseGlobalConfig, parseRuleConfig),
-		wrapper.ProcessRequestHeaders(onHttpRequestHeaders),
-		wrapper.ProcessStreamDone(onStreamDone),
-		wrapper.ProcessRequestBody(onHttpRequestBody),
-		wrapper.ProcessResponseHeaders(onHttpResponseHeaders),
-		wrapper.ProcessStreamingResponseBody(onHttpStreamingBody),
-		wrapper.ProcessResponseBody(onHttpResponseBody),
-	)
+	proxywasm.SetVMContext(&reportVM{})
 }
 
 func parseGlobalConfig(raw gjson.Result, config *TokenUsageReportConfig) error {
@@ -276,6 +268,9 @@ func rejectTeamUsage(status int) types.Action {
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig) types.Action {
+	if action := checkStandbyReporting(ctx, config); action != types.ActionContinue || config.standbyGuardOnly {
+		return action
+	}
 	path, _ := proxywasm.GetHttpRequestHeader(":path")
 	if measuredOpenAIPath(path) {
 		ctx.SetContext("openAIUsageStream", &usageStream{})

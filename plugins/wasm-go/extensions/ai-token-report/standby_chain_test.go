@@ -18,12 +18,17 @@ func TestGeneratedStandbyBillingChain(t *testing.T) {
 	const primary = "ai-route-gpt-5.5.internal"
 	const standby = "ai-route-gpt-5.5.fallback.internal"
 	const balanceCfg = `{"_rules_":[{"_match_route_":["ai-route-gpt-5.5.internal"],"serviceName":"billing","apiUrl":"https://gate.test/wj-open/v2/account/aipc/credit/status"}]}`
-	const reportCfg = `{"reportApiUrl":"https://gate.test/model/usage/report","reportServiceName":"billing"}`
+	const reportPolicy = `{"reportApiUrl":"https://gate.test/model/usage/report","reportServiceName":"billing"}`
+	const routeReport = `{"_rules_":[{"_match_route_":["ai-route-gpt-5.5.internal"],"reportApiUrl":"https://gate.test/model/usage/report","reportServiceName":"billing"}]}`
 	const team = "9943d4d9-d20b-49db-809d-88586f950fc7"
 	for _, tc := range []struct {
 		name string
+		cfg  string
 		id   int64
-	}{{"legacy-personal", 0}, {"selected-team", 57}} {
+	}{
+		{"global-personal", reportPolicy, 0}, {"global-team", reportPolicy, 57},
+		{"route-personal", routeReport, 0}, {"route-team", routeReport, 57},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			headers := [][2]string{{":authority", "model.test"}, {":method", "POST"}, {":path", "/v1/chat/completions"}, {OriginalAPIKey, "fixture"}, {"request-id", "usage-1"}}
 			if tc.id != 0 {
@@ -66,7 +71,7 @@ func TestGeneratedStandbyBillingChain(t *testing.T) {
 					state = props[teambilling.RouteFallbackProperty]
 				})
 				test.RunTest(t, func(t *testing.T) {
-					h, start := test.NewTestHost([]byte(reportCfg))
+					h, start := test.NewTestHost([]byte(tc.cfg))
 					defer h.Reset()
 					require.Equal(t, types.OnPluginStartStatusOK, start)
 					id := h.InitializeHttpContext()

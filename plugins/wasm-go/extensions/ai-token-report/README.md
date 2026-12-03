@@ -8,6 +8,8 @@ AI Token Report 插件用于将 AI 服务的 token 使用情况上报到指定�
 
 团队用量使用请求上下文内已核验的团队 ID 和原请求号，通过私有服务的 `POST /internal/model/usage/team-report` 上报。服务优先使用已有的路由或全局 `teamReportService`，仅配置 `reportApiUrl` 时使用 `onepiece-open-platform-internal.dns:8080`。个人请求继续使用原 `reportApiUrl`。OnePiece 按原请求号去重，并检查重试的计费归属。
 
+模型主路由单独配置上报时，生成的同名 `.fallback.internal` 备用路由继承主路由的上报地址、来源策略和团队投递队列。显式备用规则优先。已准入的主备切换如果缺少可用上报策略或计费归属，会在请求到达模型前返回 503。
+
 自动团队上报使用每个 Wasm 实例独立的内存重试队列。请求进入上游前预留位置，满 1024 个待处理请求时返回 503。独立于聊天连接的定时回调用相同请求 ID 和原始用量重投，直到 Open Platform 返回对应请求的成功确认（含去重确认）。失败后退避 1 至 60 秒。网关进程或 Wasm 实例重建会清空内存中的待报事件，本次未引入持久存储。
 
 ## 功能特性
