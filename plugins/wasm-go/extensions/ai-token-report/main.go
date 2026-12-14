@@ -599,8 +599,30 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config TokenUsageReportConfig,
 			ctx.SetContext("teamResultJSON", result)
 		}
 		result.feed(data)
+		if soulPriceSKU(string(sku)) {
+			// Soul's compact status JSON has no usage object for the common stream parser.
+			body := append(ctx.GetByteSliceContext("soulResultBody", nil), data...)
+			if len(body) <= 65536 {
+				ctx.SetContext("soulResultBody", body)
+			} else {
+				ctx.SetContext("soulResultOversize", true)
+				ctx.SetContext("soulResultBody", nil)
+			}
+			if endOfStream {
+				complete := !ctx.GetBoolContext("soulResultOversize", false) && soulImageComplete(body, string(sku))
+				if complete {
+					ctx.SetContext(CtxKeyTotalToken, uint64(0))
+				}
+				ctx.SetContext("soulResultComplete", complete)
+				ctx.SetContext("soulResultBody", nil)
+			}
+		}
 		if endOfStream {
-			ctx.SetContext("teamHasBillableResult", result.billable())
+			billable := result.billable()
+			if soulPriceSKU(string(sku)) {
+				billable = ctx.GetBoolContext("soulResultComplete", false)
+			}
+			ctx.SetContext("teamHasBillableResult", billable)
 			ctx.SetContext("teamResultJSON", nil)
 		}
 		ctx.SetContext(CtxKeyModel, sku)
@@ -748,8 +770,17 @@ func onHttpResponseBody(ctx wrapper.HttpContext, config TokenUsageReportConfig, 
 	if perCallModel := ctx.GetStringContext("billingPerCallModel", ""); perCallModel != "" {
 		result := resultJSON{search: perCallModel == "deepseek-search"}
 		result.feed(body)
-		if !result.billable() {
+		soulComplete := soulImageComplete(body, string(perCallModel))
+		billable := result.billable()
+		if soulPriceSKU(string(perCallModel)) {
+			billable = soulComplete
+		}
+		if !billable {
 			return types.ActionContinue
+		}
+		if soulComplete {
+			// Soul reports completed images rather than OpenAI data or token usage.
+			ctx.SetContext(CtxKeyTotalToken, uint64(0))
 		}
 		ctx.SetContext(CtxKeyModel, perCallModel)
 		ctx.SetContext("teamHasBillableResult", true)
@@ -758,6 +789,27 @@ func onHttpResponseBody(ctx wrapper.HttpContext, config TokenUsageReportConfig, 
 	reportTokenUsageFromContext(ctx, config, body)
 
 	return types.ActionContinue
+}
+
+// Only the dedicated Soul price SKU opts into its non-OpenAI response shape.
+// Creation acknowledgements, failures and unsupported batch results never bill.
+func soulPriceSKU(sku string) bool {
+	return sku == "higgsfield-ai/soul/v2/standard-720p" || sku == "higgsfield-ai/soul/v2/standard-1080p"
+}
+
+func soulImageComplete(body []byte, sku string) bool {
+	if !soulPriceSKU(sku) {
+		return false
+	}
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	root := gjson.ParseBytes(body)
+	images := root.Get("images")
+	return root.IsObject() && root.Get("status").String() == "completed" &&
+		!root.Get("error").Exists() && root.Get("request_id").Type == gjson.String && root.Get("request_id").String() != "" &&
+		images.IsArray() && len(images.Array()) == 1 && images.Array()[0].Get("url").Type == gjson.String &&
+		strings.HasPrefix(images.Array()[0].Get("url").String(), "https://")
 }
 
 func generateRandomString(length int) string {
