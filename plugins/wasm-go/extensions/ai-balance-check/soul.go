@@ -21,7 +21,9 @@ func verifySoulRequest(config *BalanceCheckConfig, body []byte) bool {
 	proof, resolution := get("X-Wujie-Soul-Proof"), get("X-Wujie-Soul-Resolution")
 	_ = proxywasm.RemoveHttpRequestHeader("X-Wujie-Soul-Proof")
 	_ = proxywasm.RemoveHttpRequestHeader("X-Wujie-Soul-Resolution")
-	id, team, key, method, path := get("request-id"), get(teamUUIDHeader), get(OriginalAPIKey), get(":method"), get(":path")
+	// Generic request-id headers are rewritten on provider routes. The worker
+	// signs this Soul-specific business ID, so billing can keep the original ID.
+	id, team, key, method, path := get("X-Wujie-Soul-Request-Id"), get(teamUUIDHeader), get(OriginalAPIKey), get(":method"), get(":path")
 	if !validFallbackRequestID(id) || !strings.HasPrefix(id, "wjat-") || !canonicalTeamUUID.MatchString(team) || key == "" || (resolution != "720p" && resolution != "1080p") {
 		return false
 	}
@@ -60,6 +62,12 @@ func verifySoulRequest(config *BalanceCheckConfig, body []byte) bool {
 	mac.Write([]byte(payload))
 	actual, err := hex.DecodeString(encoded)
 	if err != nil || !hmac.Equal(actual, mac.Sum(nil)) {
+		return false
+	}
+	if proxywasm.SetProperty([]string{"wasm.requestId"}, []byte(id)) != nil {
+		return false
+	}
+	if proxywasm.RemoveHttpRequestHeader("X-Wujie-Soul-Request-Id") != nil {
 		return false
 	}
 	config.teamImageBillingModel = "higgsfield-ai/soul/v2/standard-" + resolution

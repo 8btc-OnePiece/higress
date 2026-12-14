@@ -26,6 +26,7 @@ func TestSoulSignedWorkerRequest(t *testing.T) {
 	}{
 		{"create", "POST", "/higgsfield-ai/soul/v2/standard", body, "1080p", "wjat-original", team, "fixture", true},
 		{"status", "GET", "/higgsfield-ai/requests/" + uuid + "/status", "", "1080p", "wjat-original", team, "fixture", true},
+		{"gateway rewrites generic ID", "GET", "/higgsfield-ai/requests/" + uuid + "/status", "", "1080p", "gateway-generated", team, "fixture", true},
 		{"rewritten status", "GET", "/requests/" + uuid + "/status", "", "1080p", "wjat-original", team, "fixture", true},
 		{"changed resolution", "GET", "/higgsfield-ai/requests/" + uuid + "/status", "", "720p", "wjat-original", team, "fixture", false},
 		{"changed team", "GET", "/higgsfield-ai/requests/" + uuid + "/status", "", "1080p", "wjat-original", "4493d4d9-d20b-49db-809d-88586f950fc7", "fixture", false},
@@ -53,7 +54,11 @@ func TestSoulSignedWorkerRequest(t *testing.T) {
 				keyHash, bodyHash := sha256.Sum256([]byte("fixture")), sha256.Sum256([]byte(raw))
 				mac := hmac.New(sha256.New, []byte(secret))
 				mac.Write([]byte(strings.Join([]string{"soul-v1", timestamp, "wjat-original", team, hex.EncodeToString(keyHash[:]), tc.method, path, "1080p", hex.EncodeToString(bodyHash[:])}, "\n")))
-				h.CallOnHttpRequestHeaders([][2]string{{":method", tc.method}, {":authority", "a.test"}, {":path", tc.path}, {"content-type", "application/json"}, {"content-length", strconv.Itoa(len(tc.body))}, {OriginalAPIKey, tc.key}, {"request-id", tc.request}, {teamUUIDHeader, tc.team}, {"X-Wujie-Billing-Version", "2"}, {"X-Wujie-Soul-Resolution", tc.resolution}, {"X-Wujie-Soul-Proof", timestamp + "." + hex.EncodeToString(mac.Sum(nil))}})
+				soulID := tc.request
+				if tc.name == "gateway rewrites generic ID" {
+					soulID = "wjat-original"
+				}
+				h.CallOnHttpRequestHeaders([][2]string{{":method", tc.method}, {":authority", "a.test"}, {":path", tc.path}, {"content-type", "application/json"}, {"content-length", strconv.Itoa(len(tc.body))}, {OriginalAPIKey, tc.key}, {"request-id", tc.request}, {"X-Wujie-Soul-Request-Id", soulID}, {teamUUIDHeader, tc.team}, {"X-Wujie-Billing-Version", "2"}, {"X-Wujie-Soul-Resolution", tc.resolution}, {"X-Wujie-Soul-Proof", timestamp + "." + hex.EncodeToString(mac.Sum(nil))}})
 				if tc.method == "POST" {
 					h.CallOnHttpRequestBody([]byte(tc.body))
 				}
@@ -67,6 +72,8 @@ func TestSoulSignedWorkerRequest(t *testing.T) {
 				require.Nil(t, h.GetLocalResponse())
 				sku, _ := proxywasm.GetProperty([]string{"wasm.teamBillingPerCallModel"})
 				require.Equal(t, "higgsfield-ai/soul/v2/standard-1080p", string(sku))
+				businessID, _ := proxywasm.GetProperty([]string{"wasm.requestId"})
+				require.Equal(t, "wjat-original", string(businessID))
 				proof, _ := proxywasm.GetHttpRequestHeader("X-Wujie-Soul-Proof")
 				require.Empty(t, proof)
 			})
