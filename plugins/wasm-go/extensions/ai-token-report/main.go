@@ -440,6 +440,13 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 		if boundErr == nil {
 			identity.requestID = string(boundID)
 		}
+		if soulPriceSKU(string(perCallModel)) {
+			businessID, err := proxywasm.GetProperty([]string{"wasm.soulBusinessRequestID"})
+			if err != nil || len(businessID) == 0 || (boundErr == nil && string(boundID) != string(businessID)) {
+				return rejectTeamUsage(http.StatusServiceUnavailable)
+			}
+			identity.requestID = string(businessID)
+		}
 		if (boundErr != nil && boundErr != types.ErrorStatusNotFound) || identity.requestID == "" {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
 		}

@@ -67,6 +67,9 @@ func verifySoulRequest(config *BalanceCheckConfig, body []byte) bool {
 	if proxywasm.SetProperty([]string{"wasm.requestId"}, []byte(id)) != nil {
 		return false
 	}
+	if proxywasm.SetProperty([]string{"wasm.soulBusinessRequestID"}, []byte(id)) != nil {
+		return false
+	}
 	if proxywasm.RemoveHttpRequestHeader("X-Wujie-Soul-Request-Id") != nil {
 		return false
 	}

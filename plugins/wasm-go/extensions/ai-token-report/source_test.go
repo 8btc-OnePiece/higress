@@ -192,6 +192,7 @@ func TestPerCallSettlement(t *testing.T) {
 				require.NoError(t, host.SetProperty([]string{"wasm.teamBillingPerCallModel"}, []byte(priceModel)))
 				if soulPriceSKU(priceModel) {
 					require.NoError(t, host.SetProperty([]string{"wasm.soulExpectedRequestID"}, []byte("original")))
+					require.NoError(t, host.SetProperty([]string{"wasm.soulBusinessRequestID"}, []byte("wjat-fixture")))
 				}
 				host.CallOnRequestHeaders(id, [][2]string{{":authority", "model.test"}, {":method", "POST"}, {":path", "/team/v1/images/generations"}, {"request-id", "wjat-fixture"}, {"x-original-api-key", "fixture-key"}, {WujieTaskID, "2534"}}, false)
 				host.SetHttpRequestHeaders(id, [][2]string{{":method", "POST"}, {":authority", "provider.test"}, {":path", "/rewritten"}, {"request-id", "provider-request"}})
