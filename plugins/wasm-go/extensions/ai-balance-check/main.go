@@ -56,6 +56,7 @@ type BalanceCheckConfig struct {
 	teamFallback          string
 	teamSigningKey        string
 	teamImageBillingModel string
+	soulSigningKey        string
 }
 
 func main() {}
@@ -129,6 +130,10 @@ func parseRuleConfig(raw gjson.Result, global BalanceCheckConfig, config *Balanc
 }
 
 func parseConfig(json gjson.Result, config *BalanceCheckConfig) error {
+	config.soulSigningKey = json.Get("soulSigningKey").String()
+	if config.soulSigningKey != "" && (len(config.soulSigningKey) < 32 || json.Get("teamRouteMode").String() != "strict" || json.Get("teamSettlement").String() != "image") {
+		return fmt.Errorf("Soul requires a signing key, strict team admission and image settlement")
+	}
 	config.teamVersionGuardOnly = json.Get("teamVersionGuardOnly").Bool()
 	config.teamPaidMethod = json.Get("teamPaidMethod").String()
 	if config.teamPaidMethod != "" && (config.teamPaidMethod != http.MethodPost || !json.Get("teamPaidPaths").Exists()) {
@@ -308,6 +313,16 @@ func sendErrorResponse(ctx wrapper.HttpContext, config *BalanceCheckConfig, mess
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config BalanceCheckConfig) types.Action {
+	if config.soulSigningKey != "" {
+		method, _ := proxywasm.GetHttpRequestHeader(":method")
+		if method == http.MethodPost {
+			ctx.BufferRequestBody()
+			return types.HeaderStopIteration
+		}
+		if !verifySoulRequest(&config, nil) {
+			return teamAdmissionError(http.StatusForbidden)
+		}
+	}
 	if action := prepareRouteFallback(&config); action != types.ActionContinue {
 		return action
 	}
@@ -365,6 +380,16 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config BalanceCheckConfig) ty
 }
 
 func onTaskBody(ctx wrapper.HttpContext, config BalanceCheckConfig, body []byte) types.Action {
+	if config.soulSigningKey != "" {
+		if !verifySoulRequest(&config, body) {
+			teamAdmissionError(http.StatusForbidden)
+			return types.DataStopIterationNoBuffer
+		}
+		if admitOperation(ctx, config, "") == types.ActionContinue {
+			return types.DataContinue
+		}
+		return types.DataStopIterationAndBuffer
+	}
 	var task struct {
 		CamelCode *int `json:"taskCode"`
 		SnakeCode *int `json:"task_code"`

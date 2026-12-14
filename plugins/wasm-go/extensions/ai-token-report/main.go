@@ -473,6 +473,13 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	if len(perCallModel) != 0 {
 		requestModel = string(perCallModel)
 		ctx.SetContext("billingPerCallModel", requestModel)
+		if soulPriceSKU(requestModel) {
+			expected, err := proxywasm.GetProperty([]string{"wasm.soulExpectedRequestID"})
+			if err != nil {
+				return rejectTeamUsage(http.StatusServiceUnavailable)
+			}
+			ctx.SetContext("soulExpectedRequestID", string(expected))
+		}
 	}
 	ctx.SetContext(CtxKeyModel, requestModel)
 
@@ -609,7 +616,7 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config TokenUsageReportConfig,
 				ctx.SetContext("soulResultBody", nil)
 			}
 			if endOfStream {
-				complete := !ctx.GetBoolContext("soulResultOversize", false) && soulImageComplete(body, string(sku))
+				complete := !ctx.GetBoolContext("soulResultOversize", false) && soulImageComplete(body, string(sku)) && soulMatchesRequest(body, ctx.GetStringContext("soulExpectedRequestID", ""))
 				if complete {
 					ctx.SetContext(CtxKeyTotalToken, uint64(0))
 				}
@@ -770,7 +777,7 @@ func onHttpResponseBody(ctx wrapper.HttpContext, config TokenUsageReportConfig, 
 	if perCallModel := ctx.GetStringContext("billingPerCallModel", ""); perCallModel != "" {
 		result := resultJSON{search: perCallModel == "deepseek-search"}
 		result.feed(body)
-		soulComplete := soulImageComplete(body, string(perCallModel))
+		soulComplete := soulImageComplete(body, string(perCallModel)) && soulMatchesRequest(body, ctx.GetStringContext("soulExpectedRequestID", ""))
 		billable := result.billable()
 		if soulPriceSKU(string(perCallModel)) {
 			billable = soulComplete
@@ -795,6 +802,10 @@ func onHttpResponseBody(ctx wrapper.HttpContext, config TokenUsageReportConfig, 
 // Creation acknowledgements, failures and unsupported batch results never bill.
 func soulPriceSKU(sku string) bool {
 	return sku == "higgsfield-ai/soul/v2/standard-720p" || sku == "higgsfield-ai/soul/v2/standard-1080p"
+}
+
+func soulMatchesRequest(body []byte, expected string) bool {
+	return expected != "" && gjson.GetBytes(body, "request_id").String() == expected
 }
 
 func soulImageComplete(body []byte, sku string) bool {
