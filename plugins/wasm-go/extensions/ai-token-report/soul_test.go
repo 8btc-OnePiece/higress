@@ -2,6 +2,34 @@ package main
 
 import "testing"
 
+// A field rename cannot enforce Soul's success contract. This comparison guards
+// against replacing the adapter with a configuration that bills failed images.
+func TestSoulCannotUseLegacyImageShapeWithoutStatusValidation(t *testing.T) {
+	for _, tc := range []struct {
+		body           string
+		legacyBillable bool
+	}{
+		{
+			`{"request_id":"original","status":"completed","images":[{"url":"https://images.test/1.png"}]}`,
+			false,
+		},
+		{
+			`{"request_id":"original","status":"failed","data":[{"url":"https://images.test/1.png"}]}`,
+			true,
+		},
+		{
+			`{"request_id":"original","status":"queued","data":[{"url":"https://images.test/1.png"}]}`,
+			true,
+		},
+	} {
+		result := resultJSON{}
+		result.feed([]byte(tc.body))
+		if result.billable() != tc.legacyBillable {
+			t.Errorf("legacy contract changed: body=%s billable=%v", tc.body, result.billable())
+		}
+	}
+}
+
 func TestSoulCompletedSingleImageOnly(t *testing.T) {
 	const sku = "higgsfield-ai/soul/v2/standard-720p"
 	for _, tc := range []struct {
