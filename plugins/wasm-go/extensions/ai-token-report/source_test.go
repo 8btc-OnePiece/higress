@@ -176,6 +176,10 @@ func TestPerCallSettlement(t *testing.T) {
 			{"successful search", "200", `{"results":[{"url":"https://example.test/result"}]}`, "deepseek-search", true},
 			{"invalid search response", "200", `{"error":"disabled"}`, "deepseek-search", false},
 			{"empty result", "200", `{"data":[]}`, "gemini-3.1-flash-image-preview-times", false},
+			{"Soul completed", "200", `{"request_id":"original","status":"completed","images":[{"url":"https://images.test/1.png"}]}`, "higgsfield-ai/soul/v2/standard-720p", true},
+			{"Soul queued", "200", `{"request_id":"original","status":"queued"}`, "higgsfield-ai/soul/v2/standard-720p", false},
+			{"Soul failed", "200", `{"request_id":"original","status":"failed"}`, "higgsfield-ai/soul/v2/standard-720p", false},
+			{"Soul changed ID", "200", `{"request_id":"other","status":"completed","images":[{"url":"https://images.test/1.png"}]}`, "higgsfield-ai/soul/v2/standard-720p", false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				cfg := json.RawMessage(`{"requireTeamId":true,"reportApiUrl":"https://billing.test/model/usage/report","reportServiceName":"billing","teamReportService":"onepiece-open-platform-internal.dns"}`)
@@ -186,6 +190,10 @@ func TestPerCallSettlement(t *testing.T) {
 				priceModel := tc.priceModel
 				require.NoError(t, host.SetProperty([]string{"wasm.teamId"}, []byte("57")))
 				require.NoError(t, host.SetProperty([]string{"wasm.teamBillingPerCallModel"}, []byte(priceModel)))
+				if soulPriceSKU(priceModel) {
+					require.NoError(t, host.SetProperty([]string{"wasm.soulExpectedRequestID"}, []byte("original")))
+					require.NoError(t, host.SetProperty([]string{"wasm.soulBusinessRequestID"}, []byte("wjat-fixture")))
+				}
 				host.CallOnRequestHeaders(id, [][2]string{{":authority", "model.test"}, {":method", "POST"}, {":path", "/team/v1/images/generations"}, {"request-id", "wjat-fixture"}, {"x-original-api-key", "fixture-key"}, {WujieTaskID, "2534"}}, false)
 				host.SetHttpRequestHeaders(id, [][2]string{{":method", "POST"}, {":authority", "provider.test"}, {":path", "/rewritten"}, {"request-id", "provider-request"}})
 				host.CallOnResponseHeaders(id, [][2]string{{":status", tc.status}, {"content-type", "application/json"}}, false)

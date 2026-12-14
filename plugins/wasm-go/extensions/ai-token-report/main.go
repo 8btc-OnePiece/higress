@@ -440,6 +440,13 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 		if boundErr == nil {
 			identity.requestID = string(boundID)
 		}
+		if soulPriceSKU(string(perCallModel)) {
+			businessID, err := proxywasm.GetProperty([]string{"wasm.soulBusinessRequestID"})
+			if err != nil || len(businessID) == 0 || (boundErr == nil && string(boundID) != string(businessID)) {
+				return rejectTeamUsage(http.StatusServiceUnavailable)
+			}
+			identity.requestID = string(businessID)
+		}
 		if (boundErr != nil && boundErr != types.ErrorStatusNotFound) || identity.requestID == "" {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
 		}
@@ -473,6 +480,13 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	if len(perCallModel) != 0 {
 		requestModel = string(perCallModel)
 		ctx.SetContext("billingPerCallModel", requestModel)
+		if soulPriceSKU(requestModel) {
+			expected, err := proxywasm.GetProperty([]string{"wasm.soulExpectedRequestID"})
+			if err != nil {
+				return rejectTeamUsage(http.StatusServiceUnavailable)
+			}
+			ctx.SetContext("soulExpectedRequestID", string(expected))
+		}
 	}
 	ctx.SetContext(CtxKeyModel, requestModel)
 
@@ -602,6 +616,9 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config TokenUsageReportConfig,
 		if endOfStream {
 			ctx.SetContext("teamHasBillableResult", result.billable())
 			ctx.SetContext("teamResultJSON", nil)
+		}
+		if soulPriceSKU(sku) {
+			observeSoulResultChunk(ctx, data, endOfStream, sku)
 		}
 		ctx.SetContext(CtxKeyModel, sku)
 	}
@@ -748,8 +765,17 @@ func onHttpResponseBody(ctx wrapper.HttpContext, config TokenUsageReportConfig, 
 	if perCallModel := ctx.GetStringContext("billingPerCallModel", ""); perCallModel != "" {
 		result := resultJSON{search: perCallModel == "deepseek-search"}
 		result.feed(body)
-		if !result.billable() {
+		soulComplete := soulImageComplete(body, string(perCallModel)) && soulMatchesRequest(body, ctx.GetStringContext("soulExpectedRequestID", ""))
+		billable := result.billable()
+		if soulPriceSKU(string(perCallModel)) {
+			billable = soulComplete
+		}
+		if !billable {
 			return types.ActionContinue
+		}
+		if soulComplete {
+			// Soul reports completed images rather than OpenAI data or token usage.
+			ctx.SetContext(CtxKeyTotalToken, uint64(0))
 		}
 		ctx.SetContext(CtxKeyModel, perCallModel)
 		ctx.SetContext("teamHasBillableResult", true)
