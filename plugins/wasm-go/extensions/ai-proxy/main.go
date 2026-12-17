@@ -188,6 +188,13 @@ func onHttpRequestHeader(ctx wrapper.HttpContext, pluginConfig config.PluginConf
 	log.Debugf("[onHttpRequestHeader] provider0=%s", activeProvider.GetProviderType())
 
 	// 将 provider 类型设置到 Envoy 属性中，供后续插件使用
+	if cfg := pluginConfig.GetProviderConfig(); cfg != nil {
+		// Publish the selected provider ID, not an untrusted request header.
+		if err := proxywasm.SetProperty([]string{"wasm.billingProviderId"}, []byte(cfg.GetId())); err != nil && cfg.GetId() == "matpool" {
+			_ = proxywasm.SendHttpResponse(503, nil, nil, -1)
+			return types.HeaderStopAllIterationAndWatermark
+		}
+	}
 	propertyKey := "wasm." + provider.CtxKeyProviderType
 	_ = proxywasm.SetProperty([]string{propertyKey}, []byte(activeProvider.GetProviderType()))
 

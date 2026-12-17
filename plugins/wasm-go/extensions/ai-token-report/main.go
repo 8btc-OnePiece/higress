@@ -78,6 +78,7 @@ type TokenUsageReportRequest struct {
 
 // TokenUsageReportConfig holds the configuration for token usage reporting
 type TokenUsageReportConfig struct {
+	matpool               *matpoolConfig
 	inheritedStandby      bool
 	standbyGuardOnly      bool
 	automaticDelivery     *teamDelivery
@@ -164,6 +165,13 @@ func parseConfig(json gjson.Result, config *TokenUsageReportConfig, hasInherited
 			return fmt.Errorf("teamReportService must be a Higress DNS upstream name ending in .dns")
 		}
 		config.teamReportCluster = &wrapper.FQDNCluster{FQDN: service, Port: 8080}
+	}
+	if json.Get("matpool").Exists() {
+		cfg := &matpoolConfig{json.Get("matpool.accountRef").String(), json.Get("matpool.signingKey").String()}
+		if cfg.account == "" || len(cfg.secret) < 32 || config.teamReportCluster == nil || config.reportApiUrl == "" || config.unlistedConfig != nil {
+			return fmt.Errorf("invalid isolated matpool policy")
+		}
+		config.matpool = cfg
 	}
 	if config.requireTeamID && (config.reportApiUrl == "" || config.teamReportCluster == nil) {
 		return fmt.Errorf("reportApiUrl and teamReportService are required on team billing routes")
@@ -268,6 +276,16 @@ func rejectTeamUsage(status int) types.Action {
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig) types.Action {
+	id, _ := proxywasm.GetProperty([]string{"wasm.billingProviderId"})
+	if (string(id) == "matpool") != (config.matpool != nil) {
+		return rejectTeamUsage(http.StatusServiceUnavailable)
+	}
+	if config.matpool != nil {
+		route, _ := proxywasm.GetProperty([]string{"route_name"})
+		if config.standbyGuardOnly || strings.HasSuffix(string(route), ".fallback.internal") || getProviderType() == "" {
+			return rejectTeamUsage(http.StatusServiceUnavailable)
+		}
+	}
 	if action := checkStandbyReporting(ctx, config); action != types.ActionContinue || config.standbyGuardOnly {
 		return action
 	}
@@ -324,6 +342,9 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 			return types.ActionContinue
 		}
 	}
+	if config.matpool != nil && operation != "" && operation != "usage" {
+		return rejectTeamUsage(503)
+	}
 	if operation == "business-task" {
 		ctx.SetContext(CtxSkipPlugin, true)
 		ctx.DontReadRequestBody()
@@ -365,6 +386,9 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	}
 	settlement, _ := proxywasm.GetProperty([]string{"wasm.teamBillingSettlement"})
 	perCallModel, _ := proxywasm.GetProperty([]string{"wasm.teamBillingPerCallModel"})
+	if config.matpool != nil && (len(settlement) != 0 || len(perCallModel) != 0) {
+		return rejectTeamUsage(503)
+	}
 	switch operation {
 	case "", "read":
 	case "forward", "task_create", "task_create_sync":
@@ -450,7 +474,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 		if (boundErr != nil && boundErr != types.ErrorStatusNotFound) || identity.requestID == "" {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
 		}
-		if config.delivery != nil {
+		if config.delivery != nil && config.matpool == nil {
 			event := config.delivery.reserve(identity.requestID)
 			if event == nil {
 				return rejectTeamUsage(http.StatusServiceUnavailable)
@@ -518,6 +542,9 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config TokenUsageReportConfig, b
 		}
 	}
 
+	if config.matpool != nil {
+		return startMatpool(ctx, config, model, gjson.GetBytes(body, "model").String())
+	}
 	// 如果 model 为空，则跳过读取响应体
 	if model == "" {
 		log.Debugf("ai-token-report: request model is empty, skipping response body read")
@@ -941,6 +968,9 @@ func onStreamDone(ctx wrapper.HttpContext, config TokenUsageReportConfig) {
 }
 
 func onHttpResponseHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig) types.Action {
+	if config.matpool != nil {
+		return captureMatpool(ctx, config.forStream(ctx))
+	}
 	// Keep the status before Envoy releases response headers during body callbacks.
 	status, err := proxywasm.GetHttpResponseHeader(":status")
 	if err == nil && status != "" {
@@ -973,6 +1003,10 @@ func dispatchTeamReport(config TokenUsageReportConfig, requestID string, body []
 }
 
 func reportTokenUsageFromContext(ctx wrapper.HttpContext, config TokenUsageReportConfig, responseBody []byte) {
+	if config.matpool != nil {
+		finishMatpool(ctx, config)
+		return
+	}
 	// Add panic recovery to ensure this function never interrupts the main flow
 	defer func() {
 		if r := recover(); r != nil {
