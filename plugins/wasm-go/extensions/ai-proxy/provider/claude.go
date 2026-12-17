@@ -303,11 +303,12 @@ type claudeProvider struct {
 }
 
 type claudeStream struct {
-	pending     string
-	tools       map[int]*claudeStreamTool
-	messageId   string
-	usage       usage
-	serviceTier string
+	finishReason *string
+	pending      string
+	tools        map[int]*claudeStreamTool
+	messageId    string
+	usage        usage
+	serviceTier  string
 }
 
 type claudeStreamTool struct {
@@ -411,6 +412,13 @@ func (c *claudeProvider) OnStreamingResponseBody(ctx wrapper.HttpContext, name A
 			}
 			c.appendResponse(&out, string(body))
 			if event.Type == "message_stop" {
+				response.Choices = []chatCompletionChoice{}
+				response.Usage = &state.usage
+				usageBody, err := json.Marshal(response)
+				if err != nil {
+					return nil, err
+				}
+				c.appendResponse(&out, string(usageBody))
 				c.appendResponse(&out, "[DONE]")
 			}
 		}
@@ -660,17 +668,18 @@ func (s *claudeStream) convert(ctx wrapper.HttpContext, event *claudeTextGenStre
 		if event.Usage != nil {
 			s.usage.CompletionTokens = event.Usage.OutputTokens
 		}
-		choice.FinishReason = util.Ptr(stopReasonClaude2OpenAI(event.Delta.StopReason))
+		// A finish reason can complete the Responses stream on EOF. Wait for Claude's terminal event.
+		if event.Delta.StopReason != nil {
+			s.finishReason = util.Ptr(stopReasonClaude2OpenAI(event.Delta.StopReason))
+		}
+		return nil
 	case "message_stop":
+		choice.FinishReason = s.finishReason
 		s.usage.TotalTokens = s.usage.PromptTokens + s.usage.CompletionTokens
 	default:
 		return nil
 	}
 	response := &chatCompletionResponse{Id: s.messageId, Created: time.Now().Unix(), Model: ctx.GetStringContext(ctxKeyFinalRequestModel, ""), Object: objectChatCompletionChunk, Choices: []chatCompletionChoice{choice}, ServiceTier: s.serviceTier}
-	if event.Type == "message_stop" {
-		response.Choices = []chatCompletionChoice{}
-		response.Usage = &s.usage
-	}
 	return response
 }
 

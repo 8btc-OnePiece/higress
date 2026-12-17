@@ -66,8 +66,8 @@ func TestToolProtocolRoundTrip(t *testing.T) {
 
 func TestClaudeToolStreaming(t *testing.T) {
 	test.RunTest(t, func(t *testing.T) {
-		for _, truncated := range []bool{false, true} {
-			t.Run(map[bool]string{true: "truncated", false: "complete"}[truncated], func(t *testing.T) {
+		for _, scenario := range []string{"complete", "truncated", "missing_message_stop"} {
+			t.Run(scenario, func(t *testing.T) {
 				host, ok := test.NewTestHost([]byte(`{"provider":{"type":"claude","apiTokens":["test-only"]}}`))
 				defer host.Reset()
 				require.Equal(t, types.OnPluginStartStatusOK, ok)
@@ -87,8 +87,11 @@ func TestClaudeToolStreaming(t *testing.T) {
 					`{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":10}}`,
 					`{"type":"message_stop"}`,
 				}
-				if truncated {
+				switch scenario {
+				case "truncated":
 					msgs = msgs[:3]
+				case "missing_message_stop":
+					msgs = msgs[:len(msgs)-1]
 				}
 				var out strings.Builder
 				for i, msg := range msgs {
@@ -102,17 +105,19 @@ func TestClaudeToolStreaming(t *testing.T) {
 				}
 
 				result := out.String()
-				if truncated {
+				if scenario != "complete" {
 					require.Contains(t, result, "response.created")
 					require.NotContains(t, result, "response.completed")
 					require.NotContains(t, result, "response.function_call_arguments.done")
 					return
 				}
 				require.Contains(t, result, "response.function_call_arguments.done")
+				require.Equal(t, 1, strings.Count(result, "event: response.completed"))
 				for _, line := range strings.Split(result, "\n") {
 					if strings.HasPrefix(line, "data: ") {
 						e := gjson.Parse(strings.TrimPrefix(line, "data: "))
 						if e.Get("type").String() == "response.completed" {
+							require.Equal(t, int64(30), e.Get("response.usage.total_tokens").Int())
 							require.Equal(t, "toolu_2", e.Get("response.output.1.call_id").String())
 							require.JSONEq(t, "{}", e.Get("response.output.1.arguments").String())
 							item := e.Get("response.output.0")
