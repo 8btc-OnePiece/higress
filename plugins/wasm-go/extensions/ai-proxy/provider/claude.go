@@ -64,12 +64,12 @@ type claudeChatMessageContent struct {
 	Source       *claudeChatMessageContentSource `json:"source,omitempty"`
 	CacheControl map[string]interface{}          `json:"cache_control,omitempty"`
 	// Tool use fields
-	Id    string                 `json:"id,omitempty"`    // For tool_use
-	Name  string                 `json:"name,omitempty"`  // For tool_use
-	Input map[string]interface{} `json:"input,omitempty"` // For tool_use
+	Id    string                 `json:"id,omitempty"`   // For tool_use
+	Name  string                 `json:"name,omitempty"` // For tool_use
+	Input map[string]interface{} `json:"input,omitzero"` // For tool_use
 	// Tool result fields
 	ToolUseId string                     `json:"tool_use_id,omitempty"` // For tool_result
-	Content   claudeChatMessageContentWr `json:"content,omitempty"`     // For tool_result - can be string or array
+	Content   claudeChatMessageContentWr `json:"content,omitzero"`      // For tool_result - can be string or array
 }
 
 // UnmarshalJSON implements custom JSON unmarshaling for claudeChatMessageContentWr
@@ -300,10 +300,20 @@ func (c *claudeProviderInitializer) CreateProvider(config ProviderConfig) (Provi
 type claudeProvider struct {
 	config       ProviderConfig
 	contextCache *contextCache
+}
 
+type claudeStream struct {
+	pending     string
+	tools       map[int]*claudeStreamTool
 	messageId   string
 	usage       usage
 	serviceTier string
+}
+
+type claudeStreamTool struct {
+	index    int
+	initial  string
+	hasDelta bool
 }
 
 func (c *claudeProvider) GetProviderType() string {
@@ -343,7 +353,10 @@ func (c *claudeProvider) TransformRequestBody(ctx wrapper.HttpContext, apiName A
 	if err := c.config.parseRequestAndMapModel(ctx, request, body); err != nil {
 		return nil, err
 	}
-	claudeRequest := c.buildClaudeTextGenRequest(request)
+	claudeRequest, err := c.buildClaudeTextGenRequest(request)
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(claudeRequest)
 }
 
@@ -363,43 +376,49 @@ func (c *claudeProvider) TransformResponseBody(ctx wrapper.HttpContext, apiName 
 }
 
 func (c *claudeProvider) OnStreamingResponseBody(ctx wrapper.HttpContext, name ApiName, chunk []byte, isLastChunk bool) ([]byte, error) {
-	if isLastChunk || len(chunk) == 0 {
-		return nil, nil
-	}
-	// only process the response from chat completion, skip other responses
 	if name != ApiNameChatCompletion {
 		return chunk, nil
 	}
-
-	responseBuilder := &strings.Builder{}
-	lines := strings.Split(string(chunk), "\n")
-	for _, data := range lines {
-		// only process the line starting with "data:"
-		if strings.HasPrefix(data, "data:") {
-			// extract json data from the line
-			jsonData := strings.TrimPrefix(data, "data:")
-			var claudeResponse claudeTextGenStreamResponse
-			if err := json.Unmarshal([]byte(jsonData), &claudeResponse); err != nil {
-				log.Errorf("unable to unmarshal claude response: %v", err)
-				continue
+	const key = "claudeResponseStream"
+	state, _ := ctx.GetContext(key).(*claudeStream)
+	if state == nil {
+		state = &claudeStream{tools: make(map[int]*claudeStreamTool)}
+		ctx.SetContext(key, state)
+	}
+	var out strings.Builder
+	data := state.pending + string(chunk)
+	state.pending = ""
+	for len(data) > 0 {
+		line, rest, complete := strings.Cut(data, "\n")
+		if !complete && !isLastChunk {
+			state.pending = line
+			break
+		}
+		data = rest
+		raw, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		var event claudeTextGenStreamResponse
+		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+			log.Errorf("invalid Claude stream event: %v", err)
+			continue
+		}
+		if response := state.convert(ctx, &event); response != nil {
+			body, err := json.Marshal(response)
+			if err != nil {
+				return nil, err
 			}
-			response := c.streamResponseClaude2OpenAI(ctx, &claudeResponse)
-			if response != nil {
-				responseBody, err := json.Marshal(response)
-				if err != nil {
-					log.Errorf("unable to marshal response: %v", err)
-					return nil, err
-				}
-				c.appendResponse(responseBuilder, string(responseBody))
+			c.appendResponse(&out, string(body))
+			if event.Type == "message_stop" {
+				c.appendResponse(&out, "[DONE]")
 			}
 		}
 	}
-	modifiedResponseChunk := responseBuilder.String()
-	log.Debugf("modified response chunk: %s", modifiedResponseChunk)
-	return []byte(modifiedResponseChunk), nil
+	return []byte(out.String()), nil
 }
 
-func (c *claudeProvider) buildClaudeTextGenRequest(origRequest *chatCompletionRequest) *claudeTextGenRequest {
+func (c *claudeProvider) buildClaudeTextGenRequest(origRequest *chatCompletionRequest) (*claudeTextGenRequest, error) {
 	claudeRequest := claudeTextGenRequest{
 		Model:         origRequest.Model,
 		MaxTokens:     origRequest.getMaxTokens(),
@@ -425,13 +444,16 @@ func (c *claudeProvider) buildClaudeTextGenRequest(origRequest *chatCompletionRe
 		claudeMessage := claudeChatMessage{
 			Role: message.Role,
 		}
-		if message.IsStringContent() {
+		if message.IsStringContent() && len(message.ToolCalls) == 0 {
 			claudeMessage.Content = NewStringContent(message.StringContent())
 		} else {
 			chatMessageContents := make([]claudeChatMessageContent, 0)
 			for _, messageContent := range message.ParseContent() {
 				switch messageContent.Type {
 				case contentTypeText:
+					if messageContent.Text == "" && len(message.ToolCalls) > 0 {
+						continue
+					}
 					chatMessageContents = append(chatMessageContents, claudeChatMessageContent{
 						Type: contentTypeText,
 						Text: messageContent.Text,
@@ -473,7 +495,30 @@ func (c *claudeProvider) buildClaudeTextGenRequest(origRequest *chatCompletionRe
 					continue
 				}
 			}
+			for _, call := range message.ToolCalls {
+				input := map[string]interface{}{}
+				if call.Function.Arguments != "" {
+					dec := json.NewDecoder(strings.NewReader(call.Function.Arguments))
+					dec.UseNumber()
+					if !json.Valid([]byte(call.Function.Arguments)) || dec.Decode(&input) != nil || input == nil {
+						return nil, errors.New("invalid Claude tool arguments")
+					}
+				}
+				chatMessageContents = append(chatMessageContents, claudeChatMessageContent{Type: "tool_use", Id: call.Id, Name: call.Function.Name, Input: input})
+			}
 			claudeMessage.Content = NewArrayContent(chatMessageContents)
+		}
+		if message.Role == roleTool {
+			result := claudeChatMessageContent{Type: "tool_result", ToolUseId: message.ToolCallId, Content: claudeMessage.Content}
+			if n := len(claudeRequest.Messages); n > 0 {
+				prev := &claudeRequest.Messages[n-1]
+				if prev.Role == roleUser && len(prev.Content.ArrayValue) > 0 && prev.Content.ArrayValue[0].Type == "tool_result" {
+					prev.Content.ArrayValue = append(prev.Content.ArrayValue, result)
+					continue
+				}
+			}
+			claudeMessage.Role = roleUser
+			claudeMessage.Content = NewArrayContent([]claudeChatMessageContent{result})
 		}
 		claudeRequest.Messages = append(claudeRequest.Messages, claudeMessage)
 	}
@@ -490,18 +535,29 @@ func (c *claudeProvider) buildClaudeTextGenRequest(origRequest *chatCompletionRe
 	if tc := origRequest.getToolChoiceObject(); tc != nil {
 		claudeRequest.ToolChoice = &claudeToolChoice{
 			Name:                   tc.Function.Name,
-			Type:                   tc.Type,
+			Type:                   "tool",
 			DisableParallelToolUse: !origRequest.ParallelToolCalls,
 		}
 	}
 
-	return &claudeRequest
+	return &claudeRequest, nil
 }
 
 func (c *claudeProvider) responseClaude2OpenAI(ctx wrapper.HttpContext, origResponse *claudeTextGenResponse) *chatCompletionResponse {
-	choice := chatCompletionChoice{
-		Index:        0,
-		Message:      &chatMessage{Role: roleAssistant, Content: origResponse.Content[0].Text},
+	msg := &chatMessage{Role: roleAssistant}
+	var text strings.Builder
+	for _, block := range origResponse.Content {
+		switch block.Type {
+		case "text", "":
+			text.WriteString(block.Text)
+		case "tool_use":
+			msg.ToolCalls = append(msg.ToolCalls, toolCall{Index: len(msg.ToolCalls), Id: block.Id, Type: "function", Function: functionCall{Name: block.Name, Arguments: block.arguments()}})
+		}
+	}
+	if text.Len() > 0 {
+		msg.Content = text.String()
+	}
+	choice := chatCompletionChoice{Index: 0, Message: msg,
 		FinishReason: util.Ptr(stopReasonClaude2OpenAI(origResponse.StopReason)),
 	}
 
@@ -531,6 +587,8 @@ func stopReasonClaude2OpenAI(reason *string) string {
 		return ""
 	}
 	switch *reason {
+	case "tool_use":
+		return finishReasonToolCall
 	case "end_turn":
 		return finishReasonStop
 	case "stop_sequence":
@@ -542,86 +600,78 @@ func stopReasonClaude2OpenAI(reason *string) string {
 	}
 }
 
-func (c *claudeProvider) streamResponseClaude2OpenAI(ctx wrapper.HttpContext, origResponse *claudeTextGenStreamResponse) *chatCompletionResponse {
-	switch origResponse.Type {
-	case "message_start":
-		if origResponse.Message != nil {
-			c.messageId = origResponse.Message.Id
-			c.usage = usage{
-				PromptTokens:     origResponse.Message.Usage.InputTokens,
-				CompletionTokens: origResponse.Message.Usage.OutputTokens,
-			}
-			c.serviceTier = origResponse.Message.Usage.ServiceTier
-		}
-		var index int
-		if origResponse.Index != nil {
-			index = *origResponse.Index
-		}
-		choice := chatCompletionChoice{
-			Index: index,
-			Delta: &chatMessage{Role: roleAssistant, Content: ""},
-		}
-		return c.createChatCompletionResponse(ctx, origResponse, choice)
-
-	case "content_block_delta":
-		var index int
-		if origResponse.Index != nil {
-			index = *origResponse.Index
-		}
-		choice := chatCompletionChoice{
-			Index: index,
-			Delta: &chatMessage{Content: origResponse.Delta.Text},
-		}
-		return c.createChatCompletionResponse(ctx, origResponse, choice)
-
-	case "message_delta":
-		if origResponse.Usage != nil {
-			c.usage.CompletionTokens += origResponse.Usage.OutputTokens
-			c.usage.TotalTokens = c.usage.PromptTokens + c.usage.CompletionTokens
-		}
-
-		var index int
-		if origResponse.Index != nil {
-			index = *origResponse.Index
-		}
-		choice := chatCompletionChoice{
-			Index:        index,
-			Delta:        &chatMessage{},
-			FinishReason: util.Ptr(stopReasonClaude2OpenAI(origResponse.Delta.StopReason)),
-		}
-		return c.createChatCompletionResponse(ctx, origResponse, choice)
-	case "message_stop":
-		return &chatCompletionResponse{
-			Id:          c.messageId,
-			Created:     time.Now().UnixMilli() / 1000,
-			Model:       ctx.GetStringContext(ctxKeyFinalRequestModel, ""),
-			Object:      objectChatCompletionChunk,
-			Choices:     []chatCompletionChoice{},
-			ServiceTier: c.serviceTier,
-			Usage: &usage{
-				PromptTokens:     c.usage.PromptTokens,
-				CompletionTokens: c.usage.CompletionTokens,
-				TotalTokens:      c.usage.TotalTokens,
-			},
-		}
-	case "content_block_stop", "ping", "content_block_start":
-		log.Debugf("skip processing response type: %s", origResponse.Type)
-		return nil
-	default:
-		log.Errorf("Unexpected response type: %s", origResponse.Type)
-		return nil
+func (block *claudeTextGenContent) arguments() string {
+	if len(block.Input) == 0 {
+		return "{}"
 	}
+	data, _ := json.Marshal(block.Input)
+	return string(data)
 }
 
-func (c *claudeProvider) createChatCompletionResponse(ctx wrapper.HttpContext, response *claudeTextGenStreamResponse, choice chatCompletionChoice) *chatCompletionResponse {
-	return &chatCompletionResponse{
-		Id:          c.messageId,
-		Created:     time.Now().UnixMilli() / 1000,
-		Model:       ctx.GetStringContext(ctxKeyFinalRequestModel, ""),
-		Object:      objectChatCompletionChunk,
-		Choices:     []chatCompletionChoice{choice},
-		ServiceTier: c.serviceTier,
+func (s *claudeStream) convert(ctx wrapper.HttpContext, event *claudeTextGenStreamResponse) *chatCompletionResponse {
+	choice := chatCompletionChoice{Delta: &chatMessage{}}
+	index := 0
+	if event.Index != nil {
+		index = *event.Index
 	}
+	switch event.Type {
+	case "message_start":
+		if event.Message == nil {
+			return nil
+		}
+		s.messageId = event.Message.Id
+		s.usage.PromptTokens = event.Message.Usage.InputTokens
+		s.usage.CompletionTokens = event.Message.Usage.OutputTokens
+		s.serviceTier = event.Message.Usage.ServiceTier
+		choice.Delta.Role = roleAssistant
+		choice.Delta.Content = ""
+	case "content_block_start":
+		block := event.ContentBlock
+		if block == nil || block.Type != "tool_use" {
+			return nil
+		}
+		tool := &claudeStreamTool{index: len(s.tools), initial: block.arguments()}
+		s.tools[index] = tool
+		choice.Delta.ToolCalls = []toolCall{{Index: tool.index, Id: block.Id, Type: "function", Function: functionCall{Name: block.Name}}}
+	case "content_block_delta":
+		if event.Delta == nil {
+			return nil
+		}
+		if event.Delta.Type == "input_json_delta" {
+			tool := s.tools[index]
+			if tool == nil || event.Delta.PartialJson == "" {
+				return nil
+			}
+			tool.hasDelta = true
+			choice.Delta.ToolCalls = []toolCall{{Index: tool.index, Type: "function", Function: functionCall{Arguments: event.Delta.PartialJson}}}
+		} else {
+			choice.Delta.Content = event.Delta.Text
+		}
+	case "content_block_stop":
+		tool := s.tools[index]
+		if tool == nil || tool.hasDelta {
+			return nil
+		}
+		choice.Delta.ToolCalls = []toolCall{{Index: tool.index, Type: "function", Function: functionCall{Arguments: tool.initial}}}
+	case "message_delta":
+		if event.Delta == nil {
+			return nil
+		}
+		if event.Usage != nil {
+			s.usage.CompletionTokens = event.Usage.OutputTokens
+		}
+		choice.FinishReason = util.Ptr(stopReasonClaude2OpenAI(event.Delta.StopReason))
+	case "message_stop":
+		s.usage.TotalTokens = s.usage.PromptTokens + s.usage.CompletionTokens
+	default:
+		return nil
+	}
+	response := &chatCompletionResponse{Id: s.messageId, Created: time.Now().Unix(), Model: ctx.GetStringContext(ctxKeyFinalRequestModel, ""), Object: objectChatCompletionChunk, Choices: []chatCompletionChoice{choice}, ServiceTier: s.serviceTier}
+	if event.Type == "message_stop" {
+		response.Choices = []chatCompletionChoice{}
+		response.Usage = &s.usage
+	}
+	return response
 }
 
 func (c *claudeProvider) appendResponse(responseBuilder *strings.Builder, responseBody string) {
