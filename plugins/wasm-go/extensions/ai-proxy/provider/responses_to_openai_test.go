@@ -22,7 +22,7 @@ func TestConvertResponsesRequestToChat_BasicStringInput(t *testing.T) {
 		"stream": true,
 		"temperature": 0.2
 	}`
-	out, err := ConvertResponsesRequestToChat([]byte(body))
+	out, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestConvertResponsesRequestToChat_CodexStatelessShape(t *testing.T) {
 		"stream": true,
 		"store": false
 	}`
-	out, err := ConvertResponsesRequestToChat([]byte(body))
+	out, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestConvertResponsesRequestToChat_RejectsStateful(t *testing.T) {
 		"item_reference":       `{"model":"m","input":[{"type":"item_reference","id":"msg_1"}]}`,
 	}
 	for name, body := range cases {
-		if _, err := ConvertResponsesRequestToChat([]byte(body)); err == nil {
+		if _, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body)); err == nil {
 			t.Errorf("%s: expected error, got nil", name)
 		}
 	}
@@ -150,7 +150,7 @@ func TestConvertResponsesRequestToChat_DeveloperRoleAndUnknownItem(t *testing.T)
 		{"type":"web_search_call","action":{}},
 		{"type":"message","role":"user","content":"q"}
 	]}`
-	out, err := ConvertResponsesRequestToChat([]byte(body))
+	out, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestConvertChatResponseToResponses_Text(t *testing.T) {
 		"choices": [{"index":0,"message":{"role":"assistant","content":"hello world"},"finish_reason":"stop"}],
 		"usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18, "completion_tokens_details": {"reasoning_tokens": 3}}
 	}`
-	out, err := ConvertChatResponseToResponses([]byte(body))
+	out, err := new(ResponsesBridge).ConvertChatResponseToResponses([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestConvertChatResponseToResponses_ToolCallsAndLength(t *testing.T) {
 		]},"finish_reason":"tool_calls"}],
 		"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
 	}`
-	out, err := ConvertChatResponseToResponses([]byte(body))
+	out, err := new(ResponsesBridge).ConvertChatResponseToResponses([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestConvertChatResponseToResponses_ToolCallsAndLength(t *testing.T) {
 	}
 
 	lengthBody := strings.Replace(string(body), `"finish_reason":"tool_calls"`, `"finish_reason":"length"`, 1)
-	out2, _ := ConvertChatResponseToResponses([]byte(lengthBody))
+	out2, _ := new(ResponsesBridge).ConvertChatResponseToResponses([]byte(lengthBody))
 	if gjson.GetBytes(out2, "status").String() != "incomplete" {
 		t.Errorf("length finish should be incomplete")
 	}
@@ -243,7 +243,7 @@ func TestConvertChatResponseToResponses_ToolCallsAndLength(t *testing.T) {
 }
 
 func TestConvertChatResponseToResponses_RejectsGarbage(t *testing.T) {
-	if _, err := ConvertChatResponseToResponses([]byte(`{"error":{"message":"boom"}}`)); err == nil {
+	if _, err := new(ResponsesBridge).ConvertChatResponseToResponses([]byte(`{"error":{"message":"boom"}}`)); err == nil {
 		t.Error("expected error for non-chat body")
 	}
 }
@@ -285,7 +285,7 @@ func eventTypes(events []gjson.Result) []string {
 
 func feedChunks(t *testing.T, chunks []string) []gjson.Result {
 	t.Helper()
-	conv := NewChatToResponsesStreamConverter()
+	conv := new(ResponsesBridge).NewChatToResponsesStreamConverter()
 	var all strings.Builder
 	for i, c := range chunks {
 		out, err := conv.ProcessChunk([]byte(c), i == len(chunks)-1)
@@ -467,7 +467,7 @@ func TestStreamConversion_MissingDoneFinalizesOnLastChunk(t *testing.T) {
 		"data: {\"id\":\"c4\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
 		// 上游异常断流：没有 [DONE]，isLastChunk 兜底收尾
 	}
-	conv := NewChatToResponsesStreamConverter()
+	conv := new(ResponsesBridge).NewChatToResponsesStreamConverter()
 	var all strings.Builder
 	for i, c := range chunks {
 		out, _ := conv.ProcessChunk([]byte(c), i == len(chunks)-1)
@@ -487,7 +487,7 @@ func TestStreamConversion_MissingDoneFinalizesOnLastChunk(t *testing.T) {
 }
 
 func TestStreamConversion_EmptyOutputChunkIsNonNil(t *testing.T) {
-	conv := NewChatToResponsesStreamConverter()
+	conv := new(ResponsesBridge).NewChatToResponsesStreamConverter()
 	out, err := conv.ProcessChunk([]byte("data: {\"partial\": "), false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -546,7 +546,7 @@ func TestConvertResponsesRequestToChat_ParallelFunctionCallsMergedIntoOneAssista
 		"stream": false,
 		"store": false
 	}`
-	out, err := ConvertResponsesRequestToChat([]byte(body))
+	out, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -598,7 +598,7 @@ func TestConvertResponsesRequestToChat_InterleavedCallOutputPairsStaysValid(t *t
 		],
 		"store": false
 	}`
-	out, err := ConvertResponsesRequestToChat([]byte(body))
+	out, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -647,7 +647,7 @@ func TestConvertResponsesRequestToChat_ReasoningRoundTrip(t *testing.T) {
 		],
 		"store": false
 	}`
-	out, err := ConvertResponsesRequestToChat([]byte(body))
+	out, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -692,7 +692,7 @@ func TestConvertResponsesRequestToChat_ReasoningOrphanDropped(t *testing.T) {
 		{"type":"reasoning","summary":[{"type":"summary_text","text":"孤儿思考"}]},
 		{"type":"message","role":"user","content":"q2"}
 	]}`
-	out, err := ConvertResponsesRequestToChat([]byte(body))
+	out, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -716,7 +716,7 @@ func TestConvertResponsesRequestToChat_ReasoningEmptySummaryNoField(t *testing.T
 		{"type":"function_call","name":"shell","arguments":"{}","call_id":"c1"},
 		{"type":"function_call_output","call_id":"c1","output":"ok"}
 	]}`
-	out, err := ConvertResponsesRequestToChat([]byte(body))
+	out, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -742,7 +742,7 @@ func TestConvertChatResponseToResponses_ReasoningItem(t *testing.T) {
 		},"finish_reason":"stop"}],
 		"usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
 	}`
-	out, err := ConvertChatResponseToResponses([]byte(body))
+	out, err := new(ResponsesBridge).ConvertChatResponseToResponses([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -841,7 +841,7 @@ func TestConvertResponsesRequestToChat_ReasoningPlaceholderWhenTools(t *testing.
 		{"type":"function_call_output","call_id":"c1","output":"ok"},
 		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}
 	],"tools":[{"type":"function","name":"exec_command","parameters":{"type":"object"}}]}`
-	out, err := ConvertResponsesRequestToChat([]byte(body))
+	out, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -868,7 +868,7 @@ func TestConvertResponsesRequestToChat_ReasoningPlaceholderWhenTools(t *testing.
 		{"type":"function_call","name":"exec_command","arguments":"{}","call_id":"c1"},
 		{"type":"function_call_output","call_id":"c1","output":"ok"}
 	]}`
-	out2, err := ConvertResponsesRequestToChat([]byte(body2))
+	out2, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body2))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -884,7 +884,7 @@ func TestConvertResponsesRequestToChat_ReasoningPlaceholderWhenTools(t *testing.
 		{"type":"function_call","name":"exec_command","arguments":"{}","call_id":"c1"},
 		{"type":"function_call_output","call_id":"c1","output":"ok"}
 	],"tools":[{"type":"function","name":"exec_command","parameters":{"type":"object"}}]}`
-	out3, err := ConvertResponsesRequestToChat([]byte(body3))
+	out3, err := new(ResponsesBridge).ConvertResponsesRequestToChat([]byte(body3))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

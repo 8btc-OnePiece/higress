@@ -323,11 +323,13 @@ func onHttpRequestBody(ctx wrapper.HttpContext, pluginConfig config.PluginConfig
 		// provider sees it. Placement before normalizeOpenAiRequestBody lets the
 		// normalizer add stream_options.include_usage to the converted chat body.
 		if needResponsesConversion, _ := ctx.GetContext("needResponsesResponseConversion").(bool); needResponsesConversion {
-			converted, convErr := provider.ConvertResponsesRequestToChat(newBody)
+			bridge := &provider.ResponsesBridge{}
+			converted, convErr := bridge.ConvertResponsesRequestToChat(newBody)
 			if convErr != nil {
 				_ = util.ErrorHandler("ai-proxy.convert_req_from_responses_failed", fmt.Errorf("failed to convert responses request to chat: %v", convErr))
 				return types.ActionContinue
 			}
+			ctx.SetContext(responsesBridgeKey, bridge)
 			newBody = converted
 		}
 		// 仅 /v1/chat/completions 和 /v1/completions 接口支持 stream_options 参数
@@ -576,6 +578,8 @@ func needsResponsesResponseConversion(ctx wrapper.HttpContext) bool {
 	return needResponsesConversion
 }
 
+const responsesBridgeKey = "responsesBridge"
+
 // convertStreamingChatToResponses 把上游 chat SSE chunk 翻译成 Responses 事件流。
 // 转换器实例存在 ctx 中跨 chunk 保状态；与 claude 桥互斥（路径二选一）。
 func convertStreamingChatToResponses(ctx wrapper.HttpContext, data []byte, isLastChunk bool) ([]byte, error) {
@@ -591,7 +595,11 @@ func convertStreamingChatToResponses(ctx wrapper.HttpContext, data []byte, isLas
 		}
 	}
 	if converter == nil {
-		converter = provider.NewChatToResponsesStreamConverter()
+		bridge, ok := ctx.GetContext(responsesBridgeKey).(*provider.ResponsesBridge)
+		if !ok {
+			return data, fmt.Errorf("missing responses request context")
+		}
+		converter = bridge.NewChatToResponsesStreamConverter()
 		ctx.SetContext(responsesConverterKey, converter)
 	}
 
@@ -609,7 +617,11 @@ func convertResponseBodyToResponses(ctx wrapper.HttpContext, body []byte) ([]byt
 		return body, nil
 	}
 
-	convertedBody, err := provider.ConvertChatResponseToResponses(body)
+	bridge, ok := ctx.GetContext(responsesBridgeKey).(*provider.ResponsesBridge)
+	if !ok {
+		return body, fmt.Errorf("missing responses request context")
+	}
+	convertedBody, err := bridge.ConvertChatResponseToResponses(body)
 	if err != nil {
 		return body, fmt.Errorf("failed to convert response to responses format: %v", err)
 	}
