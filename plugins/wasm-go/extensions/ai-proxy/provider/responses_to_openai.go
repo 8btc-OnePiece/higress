@@ -54,7 +54,7 @@ const (
 //
 // 显式拒绝（返回错误）：previous_response_id、store=true、background=true、
 // item_reference——这些语义无法在 chat 协议无损表达。
-func ConvertResponsesRequestToChat(body []byte) ([]byte, error) {
+func (b *ResponsesBridge) ConvertResponsesRequestToChat(body []byte) ([]byte, error) {
 	if previousResponseID := gjson.GetBytes(body, "previous_response_id"); previousResponseID.Exists() && previousResponseID.String() != "" {
 		return nil, fmt.Errorf("responses-to-chat bridge is stateless and cannot resolve previous_response_id")
 	}
@@ -63,6 +63,12 @@ func ConvertResponsesRequestToChat(body []byte) ([]byte, error) {
 	}
 	if gjson.GetBytes(body, "background").Bool() {
 		return nil, fmt.Errorf("responses-to-chat bridge does not support background mode")
+	}
+
+	var names chatToolNames
+	chatTools, err := b.chatTools(gjson.GetBytes(body, "tools").Array(), &names)
+	if err != nil {
+		return nil, err
 	}
 
 	messages := make([]map[string]interface{}, 0, 8)
@@ -117,7 +123,7 @@ func ConvertResponsesRequestToChat(body []byte) ([]byte, error) {
 						"id":   item.Get("call_id").String(),
 						"type": "function",
 						"function": map[string]interface{}{
-							"name":      item.Get("name").String(),
+							"name":      names.alias(responseTool(item)),
 							"arguments": item.Get("arguments").String(),
 						},
 					})
@@ -159,58 +165,43 @@ func ConvertResponsesRequestToChat(body []byte) ([]byte, error) {
 		"messages": messages,
 	}
 
-	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && tools.IsArray() && len(tools.Array()) > 0 {
-		chatTools := make([]map[string]interface{}, 0, len(tools.Array()))
-		for _, t := range tools.Array() {
-			if t.Get("type").String() != "function" {
-				log.Debugf("[Responses→Chat] drop non-function tool type: %s", t.Get("type").String())
-				continue
+	if len(chatTools) > 0 {
+		chatRequest["tools"] = chatTools
+		// thinking 上游（DeepSeek V4.1-Flash 线级探针实证，OPE-9733）：请求带
+		// tools 且历史含 assistant 轮次时无条件校验 reasoning_content——即使
+		// 上一轮模型自适应跳过思考、未产出任何推理内容，回放也必须带该字段，
+		// 否则 400 拒绝整轮。对没有缓冲到思考文本的 assistant 轮次补非空占位
+		//（上游实测接受任意非空文本，仅作上下文消费，不影响 codex 侧）。
+		for _, m := range messages {
+			if m["role"] == "assistant" {
+				if _, ok := m["reasoning_content"]; !ok {
+					m["reasoning_content"] = "(no reasoning content recorded)"
+				}
 			}
-			fn := map[string]interface{}{"name": t.Get("name").String()}
-			if desc := t.Get("description"); desc.Exists() && desc.String() != "" {
-				fn["description"] = desc.String()
-			}
-			if params := t.Get("parameters"); params.Exists() {
-				fn["parameters"] = params.Value()
-			}
-			// strict 是 OpenAI Responses 专属开关，chat 上游（DeepSeek 等）不认识，
-			// 保留可能触发严格校验失败，统一剥除。
-			chatTools = append(chatTools, map[string]interface{}{
-				"type":     "function",
-				"function": fn,
-			})
 		}
-		if len(chatTools) > 0 {
-			chatRequest["tools"] = chatTools
-			// thinking 上游（DeepSeek V4.1-Flash 线级探针实证，OPE-9733）：请求带
-			// tools 且历史含 assistant 轮次时无条件校验 reasoning_content——即使
-			// 上一轮模型自适应跳过思考、未产出任何推理内容，回放也必须带该字段，
-			// 否则 400 拒绝整轮。对没有缓冲到思考文本的 assistant 轮次补非空占位
-			//（上游实测接受任意非空文本，仅作上下文消费，不影响 codex 侧）。
-			for _, m := range messages {
-				if m["role"] == "assistant" {
-					if _, ok := m["reasoning_content"]; !ok {
-						m["reasoning_content"] = "(no reasoning content recorded)"
-					}
+		if tc := gjson.GetBytes(body, "tool_choice"); tc.Exists() {
+			if tc.Type == gjson.String {
+				chatRequest["tool_choice"] = tc.String()
+			} else if tc.Get("type").String() == "function" {
+				key := responseTool(tc)
+				name, ok := names.aliases[key]
+				if key.namespace == "" {
+					name = key.name
+				} else if !ok || b.declared[name] != key {
+					return nil, fmt.Errorf("unknown namespaced tool choice")
+				}
+				// Responses: {"type":"function","name":"x"} →
+				// chat: {"type":"function","function":{"name":"x"}}
+				chatRequest["tool_choice"] = map[string]interface{}{
+					"type": "function",
+					"function": map[string]interface{}{
+						"name": name,
+					},
 				}
 			}
-			if tc := gjson.GetBytes(body, "tool_choice"); tc.Exists() {
-				if tc.Type == gjson.String {
-					chatRequest["tool_choice"] = tc.String()
-				} else if tc.Get("type").String() == "function" {
-					// Responses: {"type":"function","name":"x"} →
-					// chat: {"type":"function","function":{"name":"x"}}
-					chatRequest["tool_choice"] = map[string]interface{}{
-						"type": "function",
-						"function": map[string]interface{}{
-							"name": tc.Get("name").String(),
-						},
-					}
-				}
-			}
-			if ptc := gjson.GetBytes(body, "parallel_tool_calls"); ptc.Exists() {
-				chatRequest["parallel_tool_calls"] = ptc.Value()
-			}
+		}
+		if ptc := gjson.GetBytes(body, "parallel_tool_calls"); ptc.Exists() {
+			chatRequest["parallel_tool_calls"] = ptc.Value()
 		}
 	}
 
@@ -259,22 +250,6 @@ func responsesInputItemToChatMessage(item gjson.Result) (map[string]interface{},
 			msg["name"] = name.String()
 		}
 		return msg, nil
-
-	case "function_call":
-		toolCalls := []interface{}{
-			map[string]interface{}{
-				"id":   item.Get("call_id").String(),
-				"type": "function",
-				"function": map[string]interface{}{
-					"name":      item.Get("name").String(),
-					"arguments": item.Get("arguments").String(),
-				},
-			},
-		}
-		return map[string]interface{}{
-			"role":       "assistant",
-			"tool_calls": toolCalls,
-		}, nil
 
 	case "function_call_output":
 		output := item.Get("output")
@@ -422,6 +397,7 @@ type responsesFunctionCallItem struct {
 	Type      string `json:"type"`
 	Status    string `json:"status"`
 	CallId    string `json:"call_id"`
+	Namespace string `json:"namespace,omitempty"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
 }
@@ -467,7 +443,7 @@ type responsesResponseBody struct {
 
 // ConvertChatResponseToResponses 把上游 chat completion JSON 升维为 Responses
 // 对象（非流式路径）。
-func ConvertChatResponseToResponses(body []byte) ([]byte, error) {
+func (b *ResponsesBridge) ConvertChatResponseToResponses(body []byte) ([]byte, error) {
 	var chat chatCompletionResponse
 	if err := json.Unmarshal(body, &chat); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal upstream chat response: %v", err)
@@ -481,7 +457,7 @@ func ConvertChatResponseToResponses(body []byte) ([]byte, error) {
 	finishReason := ""
 	if len(chat.Choices) > 0 {
 		finishReason = derefString(chat.Choices[0].FinishReason)
-		resp.Output = chatChoiceToResponsesOutput(&chat.Choices[0])
+		resp.Output = b.chatChoiceToResponsesOutput(&chat.Choices[0])
 	} else {
 		resp.Output = []interface{}{}
 	}
@@ -502,6 +478,7 @@ func ConvertChatResponseToResponses(body []byte) ([]byte, error) {
 //	output_text.delta*] / [output_item.added (function_call) →
 //	function_call_arguments.delta*] → 各 item 的 done 事件 → response.completed
 type ChatToResponsesStreamConverter struct {
+	bridge *ResponsesBridge
 	lineBuf string
 
 	responseID string
@@ -542,7 +519,6 @@ type ChatToResponsesStreamConverter struct {
 
 type streamToolCallState struct {
 	chatIndex  int
-	fcID       string
 	callID     string
 	name       string
 	arguments  strings.Builder
@@ -550,8 +526,9 @@ type streamToolCallState struct {
 	closed     bool
 }
 
-func NewChatToResponsesStreamConverter() *ChatToResponsesStreamConverter {
+func (b *ResponsesBridge) NewChatToResponsesStreamConverter() *ChatToResponsesStreamConverter {
 	return &ChatToResponsesStreamConverter{
+		bridge:    b,
 		toolCalls: make(map[string]*streamToolCallState),
 		toolSlots: make(map[string]int),
 	}
@@ -675,7 +652,6 @@ func (c *ChatToResponsesStreamConverter) consumeToolCallDelta(tc *toolCall, out 
 	if !ok {
 		state = &streamToolCallState{
 			chatIndex: tc.Index,
-			fcID:      tc.Id,
 			callID:    tc.Id,
 			name:      tc.Function.Name,
 		}
@@ -693,20 +669,13 @@ func (c *ChatToResponsesStreamConverter) consumeToolCallDelta(tc *toolCall, out 
 		state.opened = true
 		c.writeEvent(out, "response.output_item.added", map[string]interface{}{
 			"output_index": c.toolSlots[key],
-			"item": map[string]interface{}{
-				"id":         state.fcID,
-				"type":       "function_call",
-				"status":     responsesStatusInProgress,
-				"call_id":    state.callID,
-				"name":       state.name,
-				"arguments":  "",
-			},
+			"item":         c.bridge.callItem(state.callID, state.name, "", responsesStatusInProgress),
 		})
 	}
 	if tc.Function.Arguments != "" {
 		state.arguments.WriteString(tc.Function.Arguments)
 		c.writeEvent(out, "response.function_call_arguments.delta", map[string]interface{}{
-			"item_id":      state.fcID,
+			"item_id":      state.callID,
 			"output_index": c.toolSlots[key],
 			"delta":        tc.Function.Arguments,
 		})
@@ -872,20 +841,13 @@ func (c *ChatToResponsesStreamConverter) closeMessage(out *strings.Builder) {
 func (c *ChatToResponsesStreamConverter) closeToolCall(out *strings.Builder, state *streamToolCallState) {
 	state.closed = true
 	c.writeEvent(out, "response.function_call_arguments.done", map[string]interface{}{
-		"item_id":      state.fcID,
+		"item_id":      state.callID,
 		"output_index": c.toolSlots[fmt.Sprintf("%d", state.chatIndex)],
 		"arguments":    state.arguments.String(),
 	})
 	c.writeEvent(out, "response.output_item.done", map[string]interface{}{
 		"output_index": c.toolSlots[fmt.Sprintf("%d", state.chatIndex)],
-		"item": responsesFunctionCallItem{
-			Id:        state.fcID,
-			Type:      "function_call",
-			Status:    responsesStatusCompleted,
-			CallId:    state.callID,
-			Name:      state.name,
-			Arguments: state.arguments.String(),
-		},
+		"item":         c.bridge.callItem(state.callID, state.name, state.arguments.String(), responsesStatusCompleted),
 	})
 }
 
@@ -909,14 +871,7 @@ func (c *ChatToResponsesStreamConverter) buildFinalOutput() []interface{} {
 	}
 	for _, key := range c.sortedToolKeys() {
 		state := c.toolCalls[key]
-		output = append(output, responsesFunctionCallItem{
-			Id:        state.fcID,
-			Type:      "function_call",
-			Status:    responsesStatusCompleted,
-			CallId:    state.callID,
-			Name:      state.name,
-			Arguments: state.arguments.String(),
-		})
+		output = append(output, c.bridge.callItem(state.callID, state.name, state.arguments.String(), responsesStatusCompleted))
 	}
 	return output
 }
@@ -1011,7 +966,7 @@ func applyFinishStatus(resp *responsesResponseBody, finishReason string) {
 	}
 }
 
-func chatChoiceToResponsesOutput(choice *chatCompletionChoice) []interface{} {
+func (b *ResponsesBridge) chatChoiceToResponsesOutput(choice *chatCompletionChoice) []interface{} {
 	output := make([]interface{}, 0, 3)
 	if choice.Message != nil {
 		// 思考内容放在 output 首位：与上游生成顺序一致（先思考后输出），
@@ -1033,14 +988,7 @@ func chatChoiceToResponsesOutput(choice *chatCompletionChoice) []interface{} {
 			})
 		}
 		for _, tc := range choice.Message.ToolCalls {
-			output = append(output, responsesFunctionCallItem{
-				Id:        tc.Id,
-				Type:      "function_call",
-				Status:    responsesStatusCompleted,
-				CallId:    tc.Id,
-				Name:      tc.Function.Name,
-				Arguments: tc.Function.Arguments,
-			})
+			output = append(output, b.callItem(tc.Id, tc.Function.Name, tc.Function.Arguments, responsesStatusCompleted))
 		}
 	}
 	return output
