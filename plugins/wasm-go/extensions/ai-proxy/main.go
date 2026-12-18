@@ -107,7 +107,6 @@ func init() {
 }
 
 func parseGlobalConfig(json gjson.Result, pluginConfig *config.PluginConfig) error {
-	log.Debugf("loading global config: %s", json.String())
 
 	pluginConfig.FromJson(json)
 	if err := pluginConfig.Validate(); err != nil {
@@ -123,7 +122,6 @@ func parseGlobalConfig(json gjson.Result, pluginConfig *config.PluginConfig) err
 }
 
 func parseOverrideRuleConfig(json gjson.Result, global config.PluginConfig, pluginConfig *config.PluginConfig) error {
-	log.Debugf("loading override rule config: %s", json.String())
 
 	*pluginConfig = global
 
@@ -305,7 +303,7 @@ func onHttpRequestBody(ctx wrapper.HttpContext, pluginConfig config.PluginConfig
 	activeProvider := pluginConfig.GetProvider()
 
 	if activeProvider == nil {
-		log.Debugf("[onHttpRequestBody] no active provider, skip processing. body=%s", string(body))
+		log.Debugf("[onHttpRequestBody] no active provider, skip processing")
 		ctx.DontReadResponseBody()
 		return types.ActionContinue
 	}
