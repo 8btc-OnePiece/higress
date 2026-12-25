@@ -277,7 +277,15 @@ func rejectTeamUsage(status int) types.Action {
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig) types.Action {
 	id, _ := proxywasm.GetProperty([]string{"wasm.billingProviderId"})
-	if (string(id) == "matpool") != (config.matpool != nil) {
+	if config.matpool == nil && string(id) == "matpool" {
+		// 矩池请求由携带 matpool 配置的上报实例负责登记与结算；通用/旧实例在此
+		// 保持静默，否则默认上报会对同一笔矩池消费再扣一次（OPE-12886 双扣）。
+		ctx.SetContext(CtxSkipPlugin, true)
+		ctx.DontReadRequestBody()
+		ctx.DontReadResponseBody()
+		return types.ActionContinue
+	}
+	if config.matpool != nil && string(id) != "matpool" {
 		return rejectTeamUsage(http.StatusServiceUnavailable)
 	}
 	if config.matpool != nil {
