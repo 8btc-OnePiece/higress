@@ -434,7 +434,14 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 	// Snapshot attribution before later request rewrites. Async reporting consumes
 	// this request context, never the (possibly modified) source header.
 	source, _ := proxywasm.GetHttpRequestHeader(config.source.headerName)
-	ctx.SetContext(CtxProductSource, config.source.normalize(source))
+	productSource := config.source.normalize(source)
+	if config.matpool != nil {
+		ctx.SetContext(ctxMatpoolTaskID, readMatpoolTaskID())
+		if source == "" {
+			productSource = "unknown"
+		}
+	}
+	ctx.SetContext(CtxProductSource, productSource)
 
 	// 检查 providerType，如果为空则跳过本插件（非 AI 路由）
 	providerType := getProviderType()

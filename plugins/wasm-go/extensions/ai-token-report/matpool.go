@@ -17,6 +17,8 @@ import (
 	"github.com/higress-group/wasm-go/pkg/wrapper"
 )
 
+const ctxMatpoolTaskID = "matpoolTaskId"
+
 type matpoolConfig struct{ account, secret string }
 type matpoolEvent struct {
 	Finished        bool   `json:"finished,omitempty"`
@@ -30,6 +32,8 @@ type matpoolEvent struct {
 	Model           string `json:"model"`
 	Upstream        string `json:"upstream"`
 	Team            int64  `json:"team,omitempty"`
+	TaskID          string `json:"taskId,omitempty"`
+	ProductSource   string `json:"productSource"`
 	Key             string `json:"key,omitempty"`
 	ProviderRequest string `json:"providerRequest,omitempty"`
 	Status          int    `json:"status,omitempty"`
@@ -50,8 +54,28 @@ func receipt(headers [][2]string) string {
 	}
 	return id
 }
-func startMatpool(ctx wrapper.HttpContext, c TokenUsageReportConfig, model, upstream string) types.Action {
 
+func readMatpoolTaskID() string {
+	headers, err := proxywasm.GetHttpRequestHeaders()
+	if err != nil {
+		return ""
+	}
+	taskID := ""
+	for _, h := range headers {
+		if !strings.EqualFold(h[0], WujieTaskID) {
+			continue
+		}
+		// Inspect the original header list so repeated values are ambiguous.
+		id, err := strconv.ParseUint(h[1], 10, 63)
+		if taskID != "" || err != nil || id == 0 {
+			return ""
+		}
+		taskID = strconv.FormatUint(id, 10)
+	}
+	return taskID
+}
+
+func startMatpool(ctx wrapper.HttpContext, c TokenUsageReportConfig, model, upstream string) types.Action {
 	identity, ok := ctx.GetContext("billingIdentity").(usageIdentity)
 	if !ok {
 		identity = readUsageIdentity()
@@ -66,7 +90,17 @@ func startMatpool(ctx wrapper.HttpContext, c TokenUsageReportConfig, model, upst
 	if err != nil {
 		return rejectTeamUsage(503)
 	}
-	event := matpoolEvent{Attempt: id.String(), Account: c.matpool.account, Gateway: gw, Business: identity.requestID, Model: model, Upstream: upstream, Team: team}
+	event := matpoolEvent{
+		Attempt:       id.String(),
+		Account:       c.matpool.account,
+		Gateway:       gw,
+		Business:      identity.requestID,
+		Model:         model,
+		Upstream:      upstream,
+		Team:          team,
+		TaskID:        ctx.GetStringContext(ctxMatpoolTaskID, ""),
+		ProductSource: ctx.GetStringContext(CtxProductSource, "unknown"),
+	}
 	ctx.SetContext("matpoolAttempt", event)
 	event.Key = key
 	if err := deliverReceipt(c, event, 0); err != nil {
