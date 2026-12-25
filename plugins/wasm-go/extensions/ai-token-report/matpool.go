@@ -101,13 +101,18 @@ func deliverReceipt(c TokenUsageReportConfig, e matpoolEvent, retry int) error {
 	if err != nil {
 		return err
 	}
+	// The endpoint consumes JSON byte[] (base64). Sign the original bytes.
+	wire, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
 	mac := hmac.New(sha256.New, []byte(c.matpool.secret))
 	mac.Write(body)
 	cluster := c.teamReportCluster
 	_, err = proxywasm.DispatchHttpCall(cluster.ClusterName(), [][2]string{
 		{":method", "POST"}, {":authority", cluster.HostName()}, {":path", "/internal/model/usage/matpool"},
 		{"content-type", "application/json"}, {"x-receipt-signature", hex.EncodeToString(mac.Sum(nil))}},
-		body, nil, uint32(c.reportTimeout), func(_, _, _ int) {
+		wire, nil, uint32(c.reportTimeout), func(_, _, _ int) {
 			if e.Finished {
 				return
 			}
