@@ -1,0 +1,152 @@
+pipeline {
+  agent { label 'supernode' }
+  options { disableConcurrentBuilds(); timestamps(); timeout(time: 30, unit: 'MINUTES'); skipDefaultCheckout(true); buildDiscarder(logRotator(numToKeepStr: '20')) }
+  parameters {
+    choice(name: 'ACTION', choices: ['preflight', 'deploy', 'rollback'], description: '仅测试环境；默认只读预检')
+    choice(name: 'REPORT_TARGET', choices: ['general', 'matpool', 'both'], description: '选择测试上报实例')
+    string(name: 'MATPOOL_EXPECTED_URL', defaultValue: '', description: '矩池实例 EXPECTED_URL')
+    string(name: 'MATPOOL_ROLLBACK_URL', defaultValue: '', description: '矩池实例 ROLLBACK_URL')
+    string(name: 'COMMIT_SHA', defaultValue: '@@DEFAULT_SHA@@', description: '完整 Git 提交 SHA')
+    string(name: 'EXPECTED_URL', defaultValue: '@@DEFAULT_URL@@', description: '当前插件 URL，防止覆盖并发修改')
+    string(name: 'ROLLBACK_URL', defaultValue: '', description: 'rollback 时填写此前构建记录中的插件 URL')
+  }
+  environment {
+    EXPECTED_API = '@@API@@'
+    IMAGE_REPO = '@@REPO@@'
+
+    NS = 'higress-system'
+  }
+  stages {
+    stage('Validate and prepare') {
+      steps {
+        script {
+          if (!(params.COMMIT_SHA ==~ /[0-9a-f]{40}/)) { error('Full commit SHA required') }
+          if (!(params.ACTION in ['preflight', 'deploy', 'rollback'])) { error('Unsupported action') }
+          if (!(params.REPORT_TARGET in ['general','matpool','both'])) { error('Unknown target') }
+          env.REPORT_TARGET = params.REPORT_TARGET
+          env.MATPOOL_EXPECTED_URL = params.MATPOOL_EXPECTED_URL
+          env.MATPOOL_ROLLBACK_URL = params.MATPOOL_ROLLBACK_URL
+          env.ACTION = params.ACTION
+          env.COMMIT_SHA = params.COMMIT_SHA
+          env.EXPECTED_URL = params.EXPECTED_URL
+          env.ROLLBACK_URL = params.ROLLBACK_URL
+          deleteDir()
+        }
+        sh '''#!/bin/bash
+set -euo pipefail
+mkdir -p .ci-bin evidence
+cat > .ci-bin/targets.py <<'GUARD'
+@@GUARD@@
+GUARD
+if command -v kubectl >/dev/null; then
+  ln -s "$(command -v kubectl)" .ci-bin/kubectl
+else
+  curl -fsSL --retry 2 --max-time 120 https://dl.k8s.io/release/v1.28.15/bin/linux/amd64/kubectl -o .ci-bin/kubectl
+  curl -fsSL --retry 2 --max-time 30 https://dl.k8s.io/release/v1.28.15/bin/linux/amd64/kubectl.sha256 -o .ci-bin/kubectl.sha256
+  (cd .ci-bin && printf '%s  kubectl\\n' "$(cat kubectl.sha256)" | sha256sum -c)
+  chmod 700 .ci-bin/kubectl
+fi
+command -v python3
+docker version --format '{{.Server.Version}}'
+'''
+      }
+    }
+    stage('Checkout pinned source') {
+      when { expression { params.ACTION in ['preflight', 'deploy'] } }
+      steps {
+        sh '''#!/bin/bash
+set -euo pipefail
+# Download the official GitHub archive addressed by the full immutable commit.
+git init source
+git -C source remote add origin https://github.com/8btc-OnePiece/higress.git
+curl --noproxy '*' --proto '=https' --tlsv1.2 -fSL --connect-timeout 15 --max-time 90   "https://codeload.github.com/8btc-OnePiece/higress/tar.gz/$COMMIT_SHA" -o evidence/source.tar.gz
+python3 - <<'PY'
+import os,tarfile,posixpath
+sha=os.environ['COMMIT_SHA']
+with tarfile.open('evidence/source.tar.gz','r:gz') as archive:
+    members=archive.getmembers()
+    assert members and all(m.name.split('/')[0]=='higress-'+sha for m in members), 'Unexpected archive commit root'
+    root='higress-'+sha
+    for m in members:
+        assert not m.name.startswith('/') and '..' not in m.name.split('/'), 'Unsafe archive path'
+        assert m.isfile() or m.isdir() or m.issym() or m.islnk(), 'Unsupported archive member'
+        if m.issym() or m.islnk():
+            assert not m.linkname.startswith('/'), 'Absolute archive link'
+            target=posixpath.normpath(posixpath.join(posixpath.dirname(m.name),m.linkname) if m.issym() else m.linkname)
+            assert target.startswith(root+'/'), 'Escaping archive link'
+PY
+mkdir -p source
+tar -xzf evidence/source.tar.gz --strip-components=1 -C source
+sha256sum evidence/source.tar.gz > evidence/source-sha256.txt
+printf '%s\n' "$COMMIT_SHA" > evidence/commit.txt
+echo "Official GitHub source archive verified: $COMMIT_SHA"
+'''
+      }
+    }
+    stage('Read-only test cluster preflight') {
+      steps {
+        withCredentials([file(credentialsId: '@@KUBE@@', variable: 'KUBECONFIG')]) {
+          sh '''#!/bin/bash
+set -euo pipefail
+export PATH="$WORKSPACE/.ci-bin:$PATH"
+test "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" = "$EXPECTED_API" || { echo "Unexpected cluster endpoint"; exit 1; }
+python3 .ci-bin/targets.py check
+kubectl -n "$NS" get deployment higress-gateway -o wide
+'''
+        }
+      }
+    }
+    stage('Regression and WASM build') {
+      when { expression { params.ACTION == 'deploy' } }
+      steps {
+        sh '''#!/bin/bash
+set -euo pipefail
+docker run --rm --name "higress-report-test-$BUILD_NUMBER" --user "$(id -u):$(id -g)" \
+  -e HOME=/tmp -e GOCACHE=/tmp/go-build -e GOPATH=/tmp/go -e GOPROXY=https://goproxy.cn,direct \
+  -v "$WORKSPACE:/workspace" -w /workspace/source/plugins/wasm-go/extensions/ai-token-report \
+  higress-registry.cn-hangzhou.cr.aliyuncs.com/plugins/wasm-go-builder@sha256:73ab0ead07a7b95cec3d550e4c8991ad4777f872bdb1b28c5a38c1072650f0e7 bash -ec 'go version; go test -count=1 -v . > /workspace/evidence/tests.log 2>&1 || { cat /workspace/evidence/tests.log; exit 1; }; cat /workspace/evidence/tests.log; GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o /workspace/evidence/plugin.wasm .'
+sha256sum evidence/plugin.wasm | tee evidence/wasm-sha256.txt
+'''
+      }
+    }
+    stage('Publish immutable image') {
+      when { expression { params.ACTION == 'deploy' } }
+      steps {
+        withCredentials([usernamePassword(credentialsId: '@@REGISTRY_CREDS@@', usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {
+          sh '''#!/bin/bash
+set -euo pipefail
+set +x
+export DOCKER_CONFIG=$(mktemp -d)
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+printf '%s' "$REGISTRY_PASSWORD" | docker login @@REGISTRY@@ --username "$REGISTRY_USER" --password-stdin
+printf 'FROM scratch\\nCOPY plugin.wasm /plugin.wasm\\nLABEL org.opencontainers.image.revision="%s"\\n' "$COMMIT_SHA" > evidence/Dockerfile
+image="$IMAGE_REPO:report-${COMMIT_SHA:0:12}-$BUILD_NUMBER"
+docker build -t "$image" evidence
+docker push "$image"
+docker inspect --format '{{index .RepoDigests 0}}' "$image" > evidence/image-digest.txt
+test -s evidence/image-digest.txt
+'''
+        }
+      }
+    }
+    stage('Update test plugin with concurrency guard') {
+      when { expression { params.ACTION in ['deploy','rollback'] } }
+      steps {
+        withCredentials([file(credentialsId: '@@KUBE@@', variable: 'KUBECONFIG')]) {
+          sh '''#!/bin/bash
+set -euo pipefail
+export PATH="$WORKSPACE/.ci-bin:$PATH"
+test "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" = "$EXPECTED_API" || { echo "Unexpected cluster endpoint"; exit 1; }
+python3 .ci-bin/targets.py apply
+'''
+        }
+      }
+    }
+  }
+  post {
+    always {
+      sh 'docker rm -f "higress-report-test-$BUILD_NUMBER" >/dev/null 2>&1 || true'
+      archiveArtifacts artifacts: 'evidence/**', allowEmptyArchive: true
+    }
+  }
+}
