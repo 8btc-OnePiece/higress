@@ -179,7 +179,7 @@ func onHttpRequestHeader(ctx wrapper.HttpContext, pluginConfig config.PluginConf
 
 	if activeProvider == nil {
 		log.Debugf("[onHttpRequestHeader] no active provider, skip processing")
-// 		ctx.DontReadRequestBody()
+		// 		ctx.DontReadRequestBody()
 		return types.ActionContinue
 	}
 
@@ -221,6 +221,12 @@ func onHttpRequestHeader(ctx wrapper.HttpContext, pluginConfig config.PluginConf
 			apiName = handler.GetApiName(path.Path)
 		}
 	} else {
+		// The Doubao-compatible entry keeps its public path. On the Matpool
+		// branch, classify it as OpenAI Chat so the provider uses its /v1 endpoint.
+		if providerConfig.GetId() == "matpool" && path.Path == "/api/v3/chat/completions" {
+			apiName = provider.ApiNameChatCompletion
+		}
+
 		// Only perform protocol conversion for non-original protocols.
 		// Auto-detect protocol based on request path and handle conversion if needed
 		// If request is Claude format (/v1/messages) but provider doesn't support it natively,
@@ -456,7 +462,7 @@ func onStreamingResponseBody(ctx wrapper.HttpContext, pluginConfig config.Plugin
 		}
 		var responseBuilder strings.Builder
 		for _, event := range events {
-// 			log.Debugf("processing event: %v", event)
+			// 			log.Debugf("processing event: %v", event)
 
 			if event.IsEndData() {
 				responseBuilder.WriteString(event.ToHttpString())
