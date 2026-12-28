@@ -39,3 +39,20 @@ func TestPrettyJSONAcrossBodyCallbacks(t *testing.T) {
 		t.Fatal(reports)
 	}
 }
+
+func TestMixedUsageCounters(t *testing.T) {
+	for _, tc := range []struct {
+		body          string
+		input, output int64
+	}{
+		{`{"usage":{"input_tokens":0,"output_tokens":0,"prompt_tokens":10,"completion_tokens":0,"total_tokens":10}}`, 10, 0},
+		{`{"usage":{"input_tokens":0,"output_tokens":0,"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}`, 8, 2},
+		{`{"usage":{"input_tokens":0,"output_tokens":0,"prompt_tokens":8,"completion_tokens":1,"total_tokens":10}}`, 0, 0},
+		{`{"usage":{"input_tokens":7,"output_tokens":3,"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}`, 7, 3},
+	} {
+		u, ok := openAIUsage([]byte(tc.body))
+		if !ok || u.InputToken != tc.input || u.OutputToken != tc.output || u.TotalToken != 10 {
+			t.Errorf("%s: %+v", tc.body, u)
+		}
+	}
+}

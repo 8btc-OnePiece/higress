@@ -118,7 +118,10 @@ func openAIUsage(data []byte) (tokenusage.TokenUsage, bool) {
 	if c == nil || c.Total == nil || *c.Total < 0 {
 		return u, false
 	}
-	if c.Input == nil && c.Output == nil {
+	// Some chat providers emit zero-valued Responses counters alongside actual chat usage.
+	zeroPlaceholders := c.Input != nil && c.Output != nil && *c.Input == 0 && *c.Output == 0 && *c.Total > 0 &&
+		c.Prompt != nil && c.Completion != nil && *c.Prompt >= 0 && *c.Completion >= 0 && *c.Prompt == *c.Total-*c.Completion
+	if (c.Input == nil && c.Output == nil) || zeroPlaceholders {
 		c.Input, c.Output = c.Prompt, c.Completion
 		c.InputDetails, c.OutputDetails = c.PromptDetails, c.CompletionDetails
 	}
