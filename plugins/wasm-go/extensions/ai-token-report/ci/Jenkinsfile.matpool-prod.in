@@ -1,0 +1,30 @@
+pipeline {
+  agent { label 'supernode' }
+  options { disableConcurrentBuilds(); timestamps(); timeout(time: 10, unit: 'MINUTES'); skipDefaultCheckout(true); buildDiscarder(logRotator(numToKeepStr: '30')) }
+  parameters {
+    choice(name: 'ACTION', choices: ['preflight', 'promote', 'rollback'], description: 'Dedicated production Matpool reporter only')
+    string(name: 'EXPECTED_VERSION', defaultValue: '', trim: true, description: 'Matpool resourceVersion from the reviewed preflight')
+    booleanParam(name: 'CONFIRM_PRODUCTION', defaultValue: false, description: 'Required for promote and rollback')
+  }
+  environment {
+    EXPECTED_API = '@@API@@'
+  }
+  stages {
+    stage('Verify production and run pinned action') {
+      steps {
+        deleteDir()
+        withCredentials([file(credentialsId: '@@KUBE@@', variable: 'KUBECONFIG')]) {
+          sh '''#!/bin/bash
+set -euo pipefail
+test "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" = "$EXPECTED_API"
+mkdir evidence
+python3 - <<'GUARD'
+@@GUARD@@
+GUARD
+'''
+        }
+      }
+      post { always { archiveArtifacts artifacts: 'evidence/*.json', allowEmptyArchive: true } }
+    }
+  }
+}
