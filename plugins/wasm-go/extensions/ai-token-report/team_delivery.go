@@ -66,12 +66,13 @@ type teamDelivery struct {
 }
 
 type teamEvent struct {
-	destination *teamDelivery
-	id          string
-	body        []byte
-	sending     bool
-	next        uint64
-	delay       uint64
+	destination  *teamDelivery
+	personalSoul bool
+	id           string
+	body         []byte
+	sending      bool
+	next         uint64
+	delay        uint64
 }
 
 func (q *teamDelivery) reserve(id string) *teamEvent {
@@ -94,9 +95,13 @@ func (b *deliveryBuffer) flush() {
 			continue
 		}
 		e.sending = true
+		path := teambilling.InternalTeamPath
+		if e.personalSoul {
+			path = "/model/usage/report"
+		}
 		_, err := proxywasm.DispatchHttpCall(q.cluster.ClusterName(), [][2]string{
 			{":method", http.MethodPost}, {":authority", q.cluster.HostName()},
-			{":path", teambilling.InternalTeamPath}, {"content-type", "application/json"},
+			{":path", path}, {"content-type", "application/json"},
 		}, e.body, nil, q.timeout, func(_, size, _ int) {
 			headers, _ := proxywasm.GetHttpCallResponseHeaders()
 			for _, h := range headers {

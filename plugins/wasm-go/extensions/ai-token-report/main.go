@@ -84,6 +84,7 @@ type TokenUsageReportConfig struct {
 	automaticDelivery     *teamDelivery
 	inferMissingOperation bool
 	delivery              *teamDelivery
+	soulDelivery          *teamDelivery
 	reportClient          wrapper.HttpClient
 	reportApiUrl          string
 	reportServiceName     string
@@ -200,6 +201,9 @@ func parseConfig(json gjson.Result, config *TokenUsageReportConfig, hasInherited
 		log.Infof("reportTimeout not configured, using default: %dms", defaultReportTimeout)
 	}
 
+	if config.requireTeamID && parsingDelivery != nil {
+		config.soulDelivery = parsingDelivery.destination(config.teamReportCluster, uint32(config.reportTimeout))
+	}
 	// Parse disableOpenaiUsage (optional)
 	if json.Get("disableOpenaiUsage").Exists() {
 		config.disableOpenaiUsage = json.Get("disableOpenaiUsage").Bool()
@@ -359,7 +363,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 		ctx.DontReadResponseBody()
 		return types.ActionContinue
 	}
-	if operation != "" {
+	if operation != "" && operation != "soul-personal" {
 		if config.automaticDelivery != nil {
 			config.delivery = config.automaticDelivery
 			config.teamReportCluster = config.delivery.cluster
@@ -398,6 +402,16 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 		return rejectTeamUsage(503)
 	}
 	switch operation {
+	case "soul-personal":
+		_, selectorErr := proxywasm.GetHttpRequestHeader(teamUUIDHeader)
+		_, ownerErr := proxywasm.GetProperty([]string{"wasm.teamPersonalOwnerUid"})
+		if marked || len(settlement) != 0 || !soulPriceSKU(string(perCallModel)) ||
+			selectorErr != types.ErrorStatusNotFound || ownerErr != types.ErrorStatusNotFound ||
+			!config.requireTeamID || config.soulDelivery == nil || config.disableOpenaiUsage {
+			return rejectTeamUsage(http.StatusServiceUnavailable)
+		}
+		config.delivery = config.soulDelivery
+		ctx.SetContext("streamReportConfig", &config)
 	case "", "read":
 	case "forward", "task_create", "task_create_sync":
 		if string(settlement) != "forward" {
@@ -458,7 +472,21 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config TokenUsageReportConfig
 
 	// Freeze the billing decision while admission properties and the original headers are available.
 	value, admissionErr := proxywasm.GetProperty([]string{"wasm.teamId"})
-	if admissionErr == nil {
+	if operation == "soul-personal" {
+		businessID, err := proxywasm.GetProperty([]string{"wasm.soulBusinessRequestID"})
+		identity := readUsageIdentity()
+		if admissionErr != types.ErrorStatusNotFound || err != nil || !strings.HasPrefix(string(businessID), "wjap-") || len(businessID) != 41 || identity.userKey == "" {
+			return rejectTeamUsage(http.StatusServiceUnavailable)
+		}
+		identity.requestID = string(businessID)
+		event := config.delivery.reserve(identity.requestID)
+		if event == nil {
+			return rejectTeamUsage(http.StatusServiceUnavailable)
+		}
+		event.personalSoul = true
+		ctx.SetContext("teamDeliveryEvent", event)
+		ctx.SetContext("billingIdentity", identity)
+	} else if admissionErr == nil {
 		teamID, err := strconv.ParseInt(string(value), 10, 64)
 		if err != nil || teamID <= 0 || config.teamReportCluster == nil || ((marked || config.requireTeamID) && config.disableOpenaiUsage) {
 			return rejectTeamUsage(http.StatusServiceUnavailable)
@@ -903,7 +931,9 @@ func reportTokenUsage(config TokenUsageReportConfig, ctx wrapper.HttpContext, mo
 	timestamp := time.Now().UnixMilli()
 	teamID, _ := ctx.GetContext("billingTeamId").(int64)
 	personalOwnerUID, _ := ctx.GetContext("billingPersonalOwnerUid").(int64)
-	if config.requireTeamID && teamID <= 0 {
+	event, _ := ctx.GetContext("teamDeliveryEvent").(*teamEvent)
+	personalSoul := event != nil && event.personalSoul && event.id == requestID && soulPriceSKU(model) && teamID == 0 && personalOwnerUID == 0
+	if config.requireTeamID && teamID <= 0 && !personalSoul {
 		log.Errorf("Missing team admission for usage report, requestId=%s", requestID)
 		return
 	}
@@ -939,8 +969,7 @@ func reportTokenUsage(config TokenUsageReportConfig, ctx wrapper.HttpContext, mo
 		config.reportApiUrl, requestID, model, inputTokens, outputTokens, totalTokens, duration)
 
 	if config.delivery != nil {
-		event := ctx.GetContext("teamDeliveryEvent").(*teamEvent)
-		if event.body == nil {
+		if event != nil && event.body == nil {
 			event.body = jsonData
 		}
 		return
