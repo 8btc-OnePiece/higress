@@ -14,7 +14,7 @@ func soulPriceSKU(sku string) bool {
 }
 
 func soulMatchesRequest(body []byte, expected string) bool {
-	return expected != "" && gjson.GetBytes(body, "request_id").String() == expected
+	return expected != "" && expected != "creation-receipt-not-billable" && gjson.GetBytes(body, "request_id").String() == expected
 }
 
 func soulImageComplete(body []byte, sku string) bool {
