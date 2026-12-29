@@ -13,6 +13,7 @@ const InternalTeamService = "onepiece-open-platform-internal.dns"
 const InternalTeamPath = "/internal/model/usage/team-report"
 const AdmissionRequestIDProperty = "wasm.wujieModelAdmissionRequestId"
 const OperationProperty = "wasm.wujieTeamBillingOperation"
+const BusinessTaskOperation = "business-task"
 const RouteFallbackProperty = "wujieModelRouteBilling"
 const PersonalOperation = "personal"
 const BananaSKU = "gemini-3.1-flash-image-preview-times"
@@ -79,6 +80,10 @@ func Operation() (string, error) {
 	}
 	if name == "wujieai-open-platform" {
 		switch path {
+		case "/wj-open/v2/open-platform/task/v2/create":
+			if method == http.MethodPost {
+				return BusinessTaskOperation, nil
+			}
 		case "/wj-open/v2/open-platform/task/task_create":
 			if method == http.MethodPost {
 				return "task_create", nil
