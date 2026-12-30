@@ -334,6 +334,9 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config BalanceCheckConfig) ty
 				return teamAdmissionError(http.StatusServiceUnavailable)
 			}
 			switch op {
+			case teambilling.BusinessTaskOperation:
+				ctx.DontReadRequestBody()
+				return admitOperation(ctx, config, op)
 			case "read", "task_create", "task_create_sync", "forward":
 				if err := proxywasm.SetProperty([]string{teambilling.OperationProperty}, []byte("business-task")); err != nil {
 					return teamAdmissionError(http.StatusServiceUnavailable)
@@ -423,6 +426,32 @@ func admitOperation(ctx wrapper.HttpContext, config BalanceCheckConfig, operatio
 		return teamAdmissionError(http.StatusServiceUnavailable)
 	}
 	marked := versionErr == nil
+
+	if operation == teambilling.BusinessTaskOperation {
+		if config.teamRouteMode == "" && config.teamEndpoint == nil && !config.teamVersionGuardOnly && config.teamPaidPaths == nil {
+			if marked {
+				selected, err := proxywasm.GetHttpRequestHeader(teamUUIDHeader)
+				if err != nil && err != types.ErrorStatusNotFound {
+					return teamAdmissionError(http.StatusServiceUnavailable)
+				}
+				if version != "2" || !canonicalTeamUUID.MatchString(strings.ToLower(selected)) {
+					return teamAdmissionError(http.StatusBadRequest)
+				}
+				if apiKey, _ := proxywasm.GetHttpRequestHeader(OriginalAPIKey); apiKey == "" {
+					return teamAdmissionError(http.StatusUnauthorized)
+				}
+			}
+			if err := proxywasm.SetProperty([]string{teambilling.OperationProperty}, []byte(operation)); err != nil {
+				return teamAdmissionError(http.StatusServiceUnavailable)
+			}
+			if marked {
+				// 开放平台校验团队权限和余额，并按幂等键恢复原任务。
+				return types.ActionContinue
+			}
+		}
+		// 无版本头的请求继续使用原有余额检查，显式配置的团队路由沿用原策略。
+		operation = "external"
+	}
 
 	if config.autoAdmission != nil {
 		op := operation

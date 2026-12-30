@@ -194,6 +194,77 @@ func TestVideoChildTaskCode(t *testing.T) {
 	})
 }
 
+func TestVideoDubbingDelegatesVersionedTeamAdmission(t *testing.T) {
+	const route = "wujieai-open-platform"
+	const path = "/wj-open/v2/open-platform/task/v2/create"
+	const balancePath = "/wj-open/v2/account/aipc/credit/status"
+	const team = "9943d4d9-d20b-49db-809d-88586f950fc7"
+	const legacyRule = `"_rules_":[{"_match_route_":["wujieai-open-platform"],"serviceName":"wujieai-pref","apiUrl":"https://pref-gate.wujieai.com/wj-open/v2/account/aipc/credit/status"}]`
+	configs := map[string]string{
+		"pref-route": "{" + legacyRule + "}",
+		"global":     `{"teamApiUrl":"https://admission.test/admit","serviceName":"billing",` + legacyRule + "}",
+	}
+	test.RunTest(t, func(t *testing.T) {
+		for name, config := range configs {
+			t.Run(name, func(t *testing.T) {
+				for _, tc := range []struct {
+					name, version, selector string
+					status                  uint32
+					legacy, omitKey         bool
+				}{
+					{name: "versioned", version: "2", selector: team},
+					{name: "unversioned", selector: team, legacy: true},
+					{name: "missing team", version: "2", status: 400},
+					{name: "invalid team", version: "2", selector: "invalid", status: 400},
+					{name: "invalid version", version: "3", selector: team, status: 400},
+					{name: "missing key", version: "2", selector: team, status: 401, omitKey: true},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						h, start := newRouteBillingHost(t, config)
+						defer h.Reset()
+						require.Equal(t, types.OnPluginStartStatusOK, start)
+						require.NoError(t, h.SetRouteName(route))
+						headers := [][2]string{{":authority", "test.example"}, {":method", "POST"}, {":path", path}, {"Idempotency-Key", "dubbing-replay"}}
+						if !tc.omitKey {
+							headers = append(headers, [2]string{OriginalAPIKey, "fixture"})
+						}
+						if tc.version != "" {
+							headers = append(headers, [2]string{"X-Wujie-Billing-Version", tc.version})
+						}
+						if tc.selector != "" {
+							headers = append(headers, [2]string{teamUUIDHeader, tc.selector})
+						}
+						action := h.CallOnHttpRequestHeaders(headers)
+						calls := h.GetHttpCalloutAttributes()
+						if tc.status != 0 {
+							require.NotNil(t, h.GetLocalResponse())
+							require.Equal(t, tc.status, h.GetLocalResponse().StatusCode)
+							require.Empty(t, calls)
+							return
+						}
+						require.Nil(t, h.GetLocalResponse())
+						if tc.legacy {
+							require.Len(t, calls, 1)
+							require.Contains(t, calls[0].Headers, [2]string{":path", balancePath})
+							return
+						}
+						require.Equal(t, types.ActionContinue, action)
+						require.Empty(t, calls)
+						for _, header := range headers[3:] {
+							value, err := proxywasm.GetHttpRequestHeader(header[0])
+							require.NoError(t, err)
+							require.Equal(t, header[1], value)
+						}
+						op, err := proxywasm.GetProperty([]string{teambilling.OperationProperty})
+						require.NoError(t, err)
+						require.Equal(t, "business-task", string(op))
+					})
+				}
+			})
+		}
+	})
+}
+
 func TestExplicitUnavailablePrecedesFreeQuery(t *testing.T) {
 	const config = `{"teamApiUrl":"https://billing.test/admit","serviceName":"billing","_rules_":[{"_match_route_":["wujieai-open-platform"],"apiUrl":"https://billing.test/legacy","teamApiUrl":"https://billing.test/admit","serviceName":"billing","teamBilling":true,"teamRouteMode":"strict","teamSettlement":"unavailable"}]}`
 	test.RunTest(t, func(t *testing.T) {
